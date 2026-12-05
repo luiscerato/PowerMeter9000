@@ -48,7 +48,8 @@ private:
 	uint8_t* buffers[bufferCount] = {};
 	uint8_t responseHeader[responseHeaderSize] = {};
 	uint32_t sessionToken = 0;
-	uint32_t sessionId = 0, recentSequence = 0;
+	std::atomic<uint32_t> sessionId{0};
+	uint32_t recentSequence = 0;
 	std::atomic<uint32_t> lastUsedMs{0};
 	uint16_t anchorBlock = 0;
 	uint16_t responseBlock = 0;
@@ -59,11 +60,12 @@ private:
 	size_t currentOffset = 0;
 	size_t totalBytes = 0;
 	volatile uint8_t producedPages = 0;
-	std::atomic<bool> active{false}, taskRunning{false}, producerFailed{false};
-	volatile uint32_t lastConsumerMs = 0;
+	std::atomic<bool> active{false}, taskRunning{false}, producerFailed{false}, consumerCopying{false};
+	std::atomic<uint32_t> lastConsumerMs{0};
 	QueueHandle_t freeQueue = nullptr;
 	QueueHandle_t readyQueue = nullptr;
 	QueueHandle_t completionQueue = nullptr;
+	nandReadTicket readTicket;
 	StaticQueue_t freeControl, readyControl, completionControl;
 	uint8_t freeData[bufferCount] = {};
 	uint8_t readyData[bufferCount] = {};

@@ -1,4 +1,5 @@
 #include "webfs_read_session.h"
+#include "read_copy_guard.h"
 #include "ESPAsyncWebServer.h"
 #include "../memory_diagnostics.h"
 #include <new>
@@ -6,10 +7,10 @@
 // Inicia la lectura de un archivo ya localizado; store contiene los bancos y file describe el rango.
 bool WebFsReadSession::begin(WebFsStore& store, const WebFsFile& file)
 {
-	if (active || taskHandle || file.bank == WebFsBank::none || !file.entry.storedSize ||
+	if (isActive() || file.bank == WebFsBank::none || !file.entry.storedSize ||
 		file.entry.dataOffset % WebFsFormat::pageSize) return false;
 	// Reserva buffers y pila solo cuando queda margen suficiente para no presionar AsyncTCP.
-	if (!memoryHasRoom(2048, bufferCount * WebFsFormat::pageSize + 12 * 1024)) {
+	if (!memoryHasRoom(2048, bufferCount * WebFsFormat::pageSize + 16 * 1024)) {
 		memoryReportState("WebFS download deferred", bufferCount * WebFsFormat::pageSize);
 		return false;
 	}
@@ -20,6 +21,7 @@ bool WebFsReadSession::begin(WebFsStore& store, const WebFsFile& file)
 	if (!freeQueue || !readyQueue || !completionQueue) return false;
 	for (uint8_t index = 0; index < bufferCount; ++index) {
 		buffers[index] = new (std::nothrow) uint8_t[WebFsFormat::pageSize];
+		trackAllocation(buffers[index], WebFsFormat::pageSize, "webfsRead");
 		if (!buffers[index]) {
 			releaseBuffers();
 			memoryReportState("WebFS page allocation failed", WebFsFormat::pageSize);
@@ -37,12 +39,14 @@ bool WebFsReadSession::begin(WebFsStore& store, const WebFsFile& file)
 	currentOffset = 0;
 	currentLength = 0;
 	producerFailed = false;
+	lastConsumerMs = millis();
 	if (++sessionId == 0) ++sessionId;
+	taskRunning = true;
 	active = true;
-	if (xTaskCreatePinnedToCore(readTaskEntry, "webfsRead", 2048, this, 1, &taskHandle, tskNO_AFFINITY) != pdPASS) {
+	if (xTaskCreatePinnedToCore(readTaskEntry, "webfsRead", 2048, this, 1, nullptr, tskNO_AFFINITY) != pdPASS) {
 		active = false;
-		taskHandle = nullptr;
 		releaseBuffers();
+		taskRunning = false;
 		memoryReportState("WebFS task allocation failed", 2048);
 		return false;
 	}
@@ -52,8 +56,9 @@ bool WebFsReadSession::begin(WebFsStore& store, const WebFsFile& file)
 // Copia bytes precargados o indica que AsyncWebServer debe reintentar; data, maxLength y offset describen la respuesta.
 size_t WebFsReadSession::copyChunk(uint8_t* data, size_t maxLength, size_t offset, uint32_t id)
 {
-	if (id != sessionId || !active) return 0;
-	if (offset >= totalBytes) { cancel(id); return 0; }
+	readCopyGuard copy(consumerCopying);
+	if (!copy || id != sessionId || !active) return 0;
+	if (!data || offset >= totalBytes) { cancel(id); return 0; }
 	if (currentBuffer == bufferCount) {
 		if (xQueueReceive(readyQueue, &currentBuffer, 0) != pdPASS) {
 			if (!producerFailed) return RESPONSE_TRY_AGAIN;
@@ -68,6 +73,7 @@ size_t WebFsReadSession::copyChunk(uint8_t* data, size_t maxLength, size_t offse
 	const uint16_t sourceOffset = offset ? 0 : firstColumn;
 	memcpy(data, buffers[currentBuffer] + sourceOffset + currentOffset, count);
 	currentOffset += count;
+	if (count) lastConsumerMs = millis();
 	if (currentOffset == currentLength) {
 		xQueueSend(freeQueue, &currentBuffer, 0);
 		currentBuffer = bufferCount;
@@ -89,13 +95,14 @@ void WebFsReadSession::cancel(uint32_t id)
 // Indica si una respuesta sigue reteniendo la sesion; sin parametros.
 bool WebFsReadSession::isActive() const
 {
-	return active || taskHandle;
+	return active || taskRunning;
 }
 
 // Libera las paginas reservadas para esta descarga; sin parametros.
 void WebFsReadSession::releaseBuffers()
 {
 	for (uint8_t index = 0; index < bufferCount; ++index) {
+		untrackAllocation(buffers[index]);
 		delete[] buffers[index];
 		buffers[index] = nullptr;
 	}
@@ -113,28 +120,34 @@ void WebFsReadSession::readTaskLoop()
 {
 	while (producedBytes < totalBytes && active) {
 		uint8_t bufferIndex = 0;
-		if (xQueueReceive(freeQueue, &bufferIndex, pdMS_TO_TICKS(50)) != pdPASS) continue;
+		if (xQueueReceive(freeQueue, &bufferIndex, pdMS_TO_TICKS(50)) != pdPASS) {
+			if (millis() - lastConsumerMs > 5000U) active = false;
+			continue;
+		}
 		if (!active) break;
-		NandIoResult stale;
-		while (xQueueReceive(completionQueue, &stale, 0) == pdPASS) {}
+		const uint32_t readId = readTicket.arm();
 		const uint32_t page = firstPage + (producedBytes + firstColumn) / WebFsFormat::pageSize;
-		if (!source->readImagePage(bank, page, buffers[bufferIndex], completionQueue, uint32_t(producedBytes + 1))) {
+		if (!source->readImagePage(bank, page, buffers[bufferIndex], completionQueue, readId, &readTicket)) {
 			producerFailed = true;
 			break;
 		}
 		NandIoResult result;
-		// Una lectura aceptada conserva el buffer hasta recibir su resultado, incluso si HTTP se desconecta.
-		while (xQueueReceive(completionQueue, &result, pdMS_TO_TICKS(100)) != pdPASS) vTaskDelay(1);
+		if (!waitStreamRead(readTicket, readId, completionQueue, result, [this]() {
+			if (millis() - lastConsumerMs > 5000U) active = false;
+			return !active;
+		}) || !active) break;
 		if (!result.success) {
 			producerFailed = true;
 			break;
 		}
 		const size_t pageBytes = producedBytes ? WebFsFormat::pageSize : WebFsFormat::pageSize - firstColumn;
 		producedBytes += min(pageBytes, totalBytes - producedBytes);
-		while (active && xQueueSend(readyQueue, &bufferIndex, pdMS_TO_TICKS(50)) != pdPASS) {}
+		if (active) xQueueSend(readyQueue, &bufferIndex, 0); // Cada pagina dispone de un lugar en readyQueue.
 	}
 	// El ultimo bloque precargado no implica que HTTP ya lo haya consumido.
-	while (active) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+	while (active && millis() - lastConsumerMs <= 5000U) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+	active = false;
+	while (consumerCopying) vTaskDelay(1);
 	releaseBuffers();
-	taskHandle = nullptr;
+	taskRunning = false;
 }

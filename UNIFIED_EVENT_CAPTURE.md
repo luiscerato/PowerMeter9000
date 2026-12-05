@@ -8,10 +8,11 @@ o WebSocket. El osciloscopio en vivo permanece separado.
 
 - Bajo y alto voltaje de cada fase comparten umbral con DIP y swell.
 - Confirmacion minima DIP, swell y corriente: 10..2000 ms, pasos de 10 ms.
-- Maximo puntual: 3700 ms desde el primer cruce. Se calcula con 5 paginas,
-  118 muestras por continuacion, 100 muestras posteriores y 2 de margen.
-- El pretrigger conserva hasta 113 muestras (1130 ms). La ventana maxima es
-  585 muestras (5850 ms nominales). El anillo previo conserva 400 muestras.
+- Maximo puntual para nuevas capturas: 3660 ms desde el primer cruce. Se
+  calcula con 5 paginas, 117 muestras por continuacion, 100 posteriores y 2
+  de margen.
+- FAST v5 guarda hasta 112 muestras previas y 580 en total (5800 ms
+  nominales). El anillo previo conserva 400 muestras.
 - Se conservan candidatos en RAM. Un puntual solo se registra al recuperar.
 - Si persiste, confirma un estado sostenido. No se guarda ademas un DIP/swell
   independiente de esa misma condicion. Alta corriente tiene inicio y retorno.
@@ -56,7 +57,7 @@ diez paginas. Wave se guarda en una particion independiente, enlazada al FAST du
 | neutralConfirmMs | 20..2000 ms |
 | neutralRecoveryMs | 20..1000 ms |
 
-La respuesta agrega `pointLimitMs=3700` y `capturePages=5`, ambos calculados,
+La respuesta agrega `pointLimitMs=3660` y `capturePages=5`, ambos calculados,
 no configurables. No existe una confirmacion separada de bajo/alto voltaje.
 
 `POST /options`, namespace `meter`, configura:
@@ -81,19 +82,25 @@ configuraciones antiguas. Las calibraciones, red, historico y logs no se borran.
 Los respaldos nuevos incluyen todos los ajustes; las claves retiradas se
 rechazan, no hay aliases ni conversion de respaldos de eventos anteriores.
 
-## Formato unico
+## Formatos FAST en NAND
 
-Solo se acepta el discriminador de formato **4**. No hay lectores de formatos
-anteriores, migraciones ni reinterpretaciones. Hay que formatear `gridEvents`
-para comenzar. Esta puesta en marcha tambien formatea `waveEvents`, nunca
-historico, NVS, WebFS ni diagnosticos.
+Se escribe **v5**; se leen **v4 y v5** sin reformatear ni migrar. Cargar
+firmware y WebFS juntos antes de consultar capturas nuevas. Los campos
+`fastV4AtBoot` y `fastV5AtBoot` de `/events/status` y del footer reflejan el
+recorrido de cabeceras del arranque, no el conteo en vivo. Retirar el lector
+v4 en una actualizacion posterior cuando el conteo de v4 al arrancar sea cero.
 
 - Cabecera raiz: **30 bytes**, mismo layout.
 - Ajustes: **48 bytes**.
 - Contexto RMS: **156 bytes**, sin modificar.
-- FAST raiz: offset **234**, hasta 113 muestras.
+- FAST raiz: offset **234**, hasta 112 muestras en v5 o 113 en v4.
 - Continuacion: cabecera **10 bytes**, 12 marcas de **12 bytes** y FAST desde
-  offset **154**, hasta 118 muestras. Las cabeceras y cada pagina tienen CRC.
+  offset **154**, hasta 117 muestras en v5 o 118 en v4.
+- Extension v5 de 20 bytes despues de las muestras: generacion Wave de 64
+  bits y dos referencias de seis bytes. Cada referencia guarda ID de 32
+  bits y tiempo de la primera muestra respecto a la raiz FAST en pasos de
+  250 us, con bit alto de continuacion. El CRC de pagina cubre la extension.
+  El cierre Wave, si existe, conserva disparo y referencia exactos.
 - Cada FAST ocupa 16 bytes: tiempo uint16 y ocho valores unsigned de 14 bits.
   Voltajes 0.025 V, corrientes 0.01 A; 16383 indica sin dato.
   Tiempo monotono en ticks de **100 us**, vuelta cada 6.5536 s. El visor
@@ -303,11 +310,20 @@ mantiene compatibilidad con las capturas v1 existentes:
   la pagina final de cada mitad contiene un cierre de 112 bytes y el resto 0xff.
   Ambas versiones guardan hasta cuatro enlaces FAST; nunca se reprograma una
   pagina usada.
-- Se captura desde el primer cruce candidato (tambien retornos). Cruces dentro
-  de una Wave activa no prolongan la captura. Al confirmar y persistir FAST se
-  asocian las Wave cuyo disparo pertenece a su ventana. El cierre espera seis
-  segundos despues de terminar las muestras para recibir enlaces tardios.
-  Un enlace fuera de ese plazo no rescata una Wave ya huerfana.
+- Solo se empieza a escribir Wave si el cruce sigue presente tras 20 ms
+  (o menos si FAST confirma antes). Conserva la marca del cruce, tambien
+  para retornos; no cambia la confirmacion de FAST ni el formato Wave.
+  Si un cruce deja menos de 250 ms en la Wave activa, puede pedir una
+  continuacion, aun si la comprobacion termina despues del empalme. Conserva
+  las paginas en cola y no repite prehistoria. Cada Wave sigue siendo v2,
+  con ID propio. Cada pagina FAST registra hasta dos referencias Wave
+  nuevas y marca las continuaciones. No hay un tope global de dos por
+  incidente: el visor lee todas las referencias validas que encuentre.
+- Se agenda el vinculo para la primera pagina FAST disponible despues de
+  que existe la primera pagina Wave. No se espera el cierre de Wave. Con
+  el vinculo durable, el cierre se graba al completar Wave; si no llega
+  a grabarse, el visor v5 recupera paginas que coincidan en ID, indice y CRC.
+  La web solo une tramos cuando concuerdan reloj y secuencia.
 - Sin confirmacion, o con fallo de escritura, el bloque queda huerfano. No se
   borra inmediatamente; se reutiliza en la siguiente vuelta del anillo.
 - Mantiene cuatro bloques pre-borrados, uno por operacion de baja prioridad,
@@ -362,8 +378,22 @@ API y web:
 - `POST /wave/config`, formulario `preMs`: persiste en NVS `wave/preMs`;
   requiere reiniciar para cambiar la reserva. Este ajuste tiene formulario
   propio y no forma parte del respaldo general de opciones anterior.
-- `GET /wave-events?eventId=N`: devuelve hasta ocho Wave confirmadas para el
+- `GET /wave-events?eventId=N&unixUs=T`: devuelve hasta ocho Wave confirmadas para el
   ID y la hora de esa raiz FAST; evita confundir IDs reciclados tras formateo.
+- `GET /wave-events/refs?waveId=N&epoch=E`: resuelve la ubicacion de un enlace v5
+  sin escanear NAND. La generacion decimal evita cruces de IDs tras formatear.
+- La pestaña Oscilografías pide lotes de `/wave-events/catalog?cursor=0` y
+  `/grid-events/wave-refs?cursor=0`. Cada respuesta completa incluye
+  `next`, `done` y ambas generaciones de almacenamiento. HTTP 202 indica
+  que hay que reintentar el mismo cursor. El lector NAND usa baja prioridad
+  y se crea solo durante cada lote.
+- El navegador cruza los enlaces de cierre v1/v2 y las referencias FAST v5
+  con los FAST que siguen en NAND. Con cierre no equivale a verificar todas
+  las muestras: el visor valida sus CRC al abrir. Si hay páginas FAST
+  ilegibles, las asociaciones no resueltas se marcan sin verificar.
+- Eventos, Historial y Oscilografías comparten el mismo binario local por
+  placa, generación Wave, versión e ID. Las claves anteriores se migran
+  cuando se vuelven a usar; los binarios incompletos no se guardan en caché.
 - `GET /wave-events/data?block=B&page=P&version=V&waveId=N`: 65536 bytes v2
   o 131072 bytes v1. Las consultas antiguas de dos parametros siguen sirviendo
   capturas v1. El bloque se fija contra reutilizacion durante la descarga.

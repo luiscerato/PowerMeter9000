@@ -21,13 +21,13 @@ async function run() {
                 if(fields.has('rec.dip'))calls.push('events:capture');
                 if(fields.has('wave.on'))calls.push('wave');
             }};
-        const networkKeys = new Set(['sta-ssid', 'sta-pass', 'ap-pass', 'ota-pass', 'time-server', 'debug-pass', 'mqtt-pass', 'mqtt-server', 'mqtt-user', 'ota-name', 'debug-name', 'ap-ssid', 'sta-ip', 'sta-mask', 'sta-gw', 'sta-dns1', 'sta-dns2', 'ap-ip', 'ap-mask', 'ap-gw']);
-        const boolKeys = new Set(['staticIp', 'ap-hide', 'ap-custom-ip', 'ota-enabled', 'time-sync', 'debug-enabled', 'mqtt-enabled', 'dipEnabled', 'swellEnabled', 'overcurrent']);
+        const networkKeys = new Set(['sta-ssid', 'sta-pass', 'ap-pass', 'ota-pass', 'time-server', 'udp-key', 'mqtt-pass', 'mqtt-server', 'mqtt-user', 'ota-name', 'ap-ssid', 'sta-ip', 'sta-mask', 'sta-gw', 'sta-dns1', 'sta-dns2', 'ap-ip', 'ap-mask', 'ap-gw']);
+        const boolKeys = new Set(['staticIp', 'ap-hide', 'ap-custom-ip', 'ota-enabled', 'time-sync', 'mqtt-enabled', 'dipEnabled', 'swellEnabled', 'overcurrent']);
         const signedKeys = new Set(['wifi-mode', 'time-dsttime', 'time-minwest', 'dipMs', 'swellMs', 'ocMs']);
         const unsignedKeys = new Set(['time-start', 'mqtt-port', 'eventPrevSamples', 'eventPostSamples', 'eventMaxSamples']);
         const floatKeys = new Set(['ocCurrent', 'ocHyst']);
         const networkValues={};
-        for(const key of networkKeys)networkValues[key]=key==='sta-pass'?'clear"text':key+'-value';
+        for(const key of networkKeys)networkValues[key]=key==='sta-pass'?'clear"text':key==='udp-key'?'rescue-key-test-123456':key+'-value';
         Object.assign(networkValues,{'sta-ip':'192.168.1.90','sta-mask':'255.255.255.0','sta-gw':'192.168.1.1',
             'sta-dns1':'1.1.1.1','sta-dns2':'0.0.0.0','ap-ip':'192.168.4.1','ap-mask':'255.255.255.0','ap-gw':'192.168.4.1',
             'wifi-mode':1,'time-dsttime':0,'time-minwest':180,'time-start':5,'mqtt-port':1883});
@@ -117,6 +117,7 @@ async function run() {
         await page.addScriptTag({path: path.join(root, 'data/lib/jquery-3.6.4.min.js')});
         await page.addScriptTag({path: path.join(root, 'data/lib/bootstrap.bundle.min.js')});
         await page.addScriptTag({path: path.join(root, 'data/app_appearance.js')});
+        await page.addScriptTag({path: path.join(root, 'data/material_icons.js')});
         await page.addScriptTag({path: path.join(root, 'data/history_cache.js')});
         await page.addScriptTag({path: path.join(root, 'data/index.js')});
         await page.addScriptTag({path: path.join(root, 'data/network_settings.js')});

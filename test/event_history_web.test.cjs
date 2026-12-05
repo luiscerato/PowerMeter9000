@@ -33,6 +33,7 @@ function makePreviewWave(eventId, waveId = 100 + eventId, offset = 0) {
         const at = packet * 2048;
         view.setUint32(at, 0x32564157, true); view.setUint32(at + 4, waveId, true);
         view.setUint32(at + 8, 808000 + offset + packet * 24000, true);
+        view.setUint16(at + 16, packet * 192, true);
         view.setUint8(at + 28, 2); view.setUint8(at + 29, packet); view.setUint16(at + 30, 192, true);
         bytes.set(old.subarray(packet * 4096 + 64, packet * 4096 + 64 + 2016), at + 32);
         view.setUint32(at + 20, waveCodec.waveCrc32(bytes, at + 32, 2016), true);
@@ -52,14 +53,18 @@ async function run() {
     try {
         for (const width of [1280, 390]) {
             const page = await browser.newPage({viewport: {width, height: 900}}), errors = [], order = [];
-            let active = 0, peak = 0;
+            let active = 0, peak = 0, transientListFailures = 1, listRequests = 0;
             const waveOrder = [];
             const fixtures = {1: makeCapture(1, start, 1, 4, 1000), 2: makeCapture(2, start + 30000, 4, 1, 30000)};
             page.on('pageerror', error => errors.push(error.message));
             await page.route('http://app.test/**', async route => {
                 const url = new URL(route.request().url());
                 if (url.pathname === '/grid-events') return route.fulfill({json: {eventCount: 2, oldestId: 1, newestId: 2}});
-                if (url.pathname === '/grid-events/list') return route.fulfill({json: {events: [{i: 1, t: start}, {i: 2, t: start + 30000}]}});
+                if (url.pathname === '/grid-events/list') {
+                    ++listRequests;
+                    if (transientListFailures-- > 0) return route.fulfill({status: 502, body: 'temporary gateway error'});
+                    return route.fulfill({json: {events: [{i: 1, t: start}, {i: 2, t: start + 30000}]}});
+                }
                 if (url.pathname === '/wave-events') {
                     const eventId = Number(url.searchParams.get('eventId'));
                     const ids = eventId === 1 ? [101, 201] : [101, 102];
@@ -90,10 +95,16 @@ async function run() {
             assert.equal(await page.locator('#eventHistoryRows tr').count(), 1);
             await page.waitForFunction(() => !eventHistory.controller && eventHistory.captures.length === 2);
             assert.deepEqual(order, [2, 1]); assert.equal(peak, 1);
+            assert.equal(listRequests, 2, 'un HTTP 502 transitorio espera y reintenta sin cancelar el analisis');
             assert.equal(await page.locator('#eventHistoryRows tr').count(), 1);
             assert.match(await page.locator('#eventHistoryRows').textContent(), /30.0 s/);
             await page.evaluate(() => {eventHistory.captures[0].partial=true;renderEventHistory();});
             await page.locator('#eventHistoryWarning').waitFor({state:'visible'});
+            assert.ok(await page.evaluate(() => {
+                const alert = document.querySelector('#eventHistoryWarning').getBoundingClientRect();
+                const close = document.querySelector('#eventHistoryWarning .btn-close').getBoundingClientRect();
+                return Math.abs(alert.top + alert.height / 2 - close.top - close.height / 2) < 1;
+            }));
             await page.locator('#eventHistoryWarning .btn-close').click();
             assert.equal(await page.locator('#eventHistoryWarning').count(),1,'cerrar no elimina el aviso del DOM');
             await page.evaluate(() => renderEventHistory());
@@ -142,11 +153,81 @@ async function run() {
             assert.equal(await page.locator('#eventHistoryPreviewCapture').inputValue(), '1');
             assert.match(await page.locator('#eventHistoryPreviewWaveStatus').textContent(), /3 oscilografias.*17856 muestras Wave/);
             assert.match(await page.locator('#eventHistoryPreviewFastStatus').textContent(), /2 \/ 2 capturas FAST/);
+            const recordTable = page.locator('#eventHistoryPreviewRecords');
+            assert.equal(await recordTable.isVisible(), true);
+            const fastTools = page.locator('#eventHistoryPreviewFast').locator('xpath=following-sibling::*[1]');
+            assert.ok(await page.evaluate(() => {
+                const chart = document.querySelector('#eventHistoryPreviewFast').getBoundingClientRect();
+                const tools = document.querySelector('#eventHistoryPreviewFast + .eventHistoryChartTools').getBoundingClientRect();
+                return tools.left >= chart.right;
+            }));
+            assert.equal(await page.evaluate(() => eventHistoryPreview.charts.every(chart =>
+                Number.isFinite(chart.options.axisY.minimum) && Number.isFinite(chart.options.axisY.maximum) &&
+                chart.options.axisY.minimum < chart.options.axisY.maximum)), true);
+            assert.equal(await page.locator('#eventHistoryPreviewFast .canvasjs-chart-toolbar').isVisible(), false);
+            await fastTools.getByRole('button', {name: 'Mover FAST'}).click();
+            assert.equal(await page.evaluate(() => eventHistoryPreview.charts.every(chart => chart.panEnabled && !chart.zoomEnabled)), true);
+            await fastTools.getByRole('button', {name: 'Mover FAST'}).click();
+            assert.equal(await page.evaluate(() => eventHistoryPreview.charts.every(chart => chart.zoomEnabled && !chart.panEnabled)), true);
+            await page.evaluate(() => setEventHistoryPreviewRange([100, 200]));
+            await fastTools.getByRole('button', {name: 'Restablecer zoom de FAST'}).click();
+            assert.equal(await page.evaluate(() => eventHistoryPreview.range), null);
+            await fastTools.getByRole('button', {name: 'Ampliar FAST'}).click();
+            assert.equal(await page.locator('#eventHistoryPreviewFast').evaluate(el => el.parentElement.classList.contains('eventHistoryChartExpanded')), true);
+            assert.deepEqual(await page.evaluate(() => {
+                const options = eventHistoryPreview.charts.find(chart => chart.options.signalTarget === 'eventHistoryPreviewFast').options;
+                return [options.axisX.labelFontSize, options.axisY.labelFontSize, options.axisY2.labelFontSize];
+            }), [11,11,11]);
+            await fastTools.locator('summary').click();
+            assert.notEqual(await fastTools.locator('[name=vmin]').inputValue(), '');
+            await fastTools.getByRole('button', {name: 'Aplicar'}).click();
+            assert.deepEqual(await page.evaluate(() => eventHistoryPreview.chartLimits.eventHistoryPreviewFast), {});
+            await fastTools.locator('summary').click();
+            await fastTools.locator('[name=vmin]').fill('100');
+            await fastTools.locator('[name=vmax]').fill('250');
+            await fastTools.getByRole('button', {name: 'Aplicar'}).click();
+            assert.deepEqual(await page.evaluate(() => {
+                const axis = eventHistoryPreview.charts.find(chart => chart.options.signalTarget === 'eventHistoryPreviewFast').options.axisY;
+                return [axis.minimum, axis.maximum];
+            }), [100, 250]);
+            await fastTools.locator('summary').click();
+            assert.equal(await fastTools.locator('[name=vmin]').inputValue(), '100');
+            await fastTools.getByRole('button', {name: 'Automático'}).click();
+            assert.deepEqual(await page.evaluate(() => eventHistoryPreview.chartLimits.eventHistoryPreviewFast), {});
+            await fastTools.getByRole('button', {name: 'Calcular V mín'}).click();
+            assert.notEqual(await fastTools.locator('[name=vmin]').inputValue(), '');
+            await fastTools.getByRole('button', {name: 'Alternar S', exact:true}).click();
+            assert.equal(await page.evaluate(() => eventHistoryPreview.chartSignals.eventHistoryPreviewFast.has('vs') && eventHistoryPreview.chartSignals.eventHistoryPreviewFast.has('is') &&
+                !eventHistoryPreview.signals.has('vs') && !eventHistoryPreview.charts[1].options.data.find(series => series.signalKey === 'vs').visible), true);
+            await fastTools.getByRole('button', {name: 'Alternar S', exact:true}).click();
+            await fastTools.locator('summary').click();
+            await fastTools.getByRole('button', {name: 'Ampliar FAST'}).click();
+            await page.evaluate(() => renderEventHistoryPreviewRecords([-10001, -10000, 10000, 60000].map(at => ({at, durationMs: 0,
+                state:{subject: 0, previous: 0, current: 1}})), eventHistoryPreview.item.start));
+            const times = await recordTable.locator('tbody button').allTextContents();
+            assert.deepEqual(times, ['−10,001 s', '−10,000 s', '0,000 s', '+10,000 s', '+1 min 0,000 s']);
+            assert.equal(await recordTable.locator('thead th').count(), 3);
+            assert.match(await recordTable.locator('tbody tr').nth(2).locator('td').nth(0).textContent(), /\d+\/\d+\/\d+.*\d+:\d+/);
+            await recordTable.locator('tbody button').last().click();
+            assert.deepEqual(await page.evaluate(() => eventHistoryPreview.range), [59950, 60050]);
+            await page.evaluate(() => {eventHistoryPreview.viewMode = 'auto'; eventHistoryPreview.range = null; renderEventHistoryPreview();});
             assert.deepEqual(waveOrder, [101, 201, 102]);
             const merged = await page.evaluate(() => ({events:eventHistoryPreview.events.length, waves:eventHistoryPreview.waves.length,
                 gaps:eventHistoryPreview.charts[1].options.data[0].dataPoints.filter(point => point.y === null).length,
                 maximum:eventHistoryPreview.charts[0].options.axisX.viewportMaximum}));
             assert.equal(merged.events, 2); assert.equal(merged.waves, 3); assert.ok(merged.gaps > 0); assert.ok(merged.maximum < 15000);
+            await page.evaluate(() => {
+                window.testWaveSegments = eventHistoryPreview.waveSegments;
+                eventHistoryPreview.waveSegments = [];
+                renderEventHistoryPreview();
+            });
+            assert.equal(await page.locator('#eventHistoryPreviewFast').isVisible(), true);
+            assert.equal(await page.locator('#eventHistoryPreviewWave').isVisible(), false);
+            await page.evaluate(() => {
+                eventHistoryPreview.waveSegments = window.testWaveSegments;
+                delete window.testWaveSegments;
+                renderEventHistoryPreview();
+            });
             assert.deepEqual(await page.locator('#eventHistoryPreviewSections button').allTextContents(), ['Inicio','Fin']);
             assert.match(await page.locator('#eventHistoryPreviewSectionStatus').textContent(), /Tramo 1 de 2/);
             await page.evaluate(() => {
@@ -170,6 +251,17 @@ async function run() {
             assert.deepEqual(await page.evaluate(() => [...eventHistoryPreview.signals].sort()), ['ir','vr']);
             await page.locator('#eventHistoryPreviewSignals [aria-label="Fases S"]').click();
             assert.deepEqual(await page.evaluate(() => [...eventHistoryPreview.signals].sort()), ['is','vs']);
+            await page.evaluate(() => {
+                eventHistoryPreview.markers = [
+                    {at:0,state:{subject:0,isCurrent:false,previous:0,current:1}},
+                    {at:1000,state:{subject:1,isCurrent:false,previous:1,current:2}},
+                    {at:2000,state:{subject:1,isCurrent:true,previous:1,current:5}}
+                ];
+                updateEventHistorySignals();
+            });
+            const selectedRows = await page.locator('#eventHistoryPreviewRecords tbody tr').allTextContents();
+            assert.equal(selectedRows.length, 3);
+            assert.ok(selectedRows.every(text => !text.includes('Fase R')));
             await page.locator('#eventHistoryPreviewSignals [aria-label="Fases S"]').click();
             assert.deepEqual(await page.evaluate(() => [...eventHistoryPreview.signals].sort()), ['is','vs']);
             await page.locator('#eventHistoryPreviewSignals [aria-label="Fases T"]').click();
@@ -186,15 +278,14 @@ async function run() {
             assert.equal(await page.locator('#eventHistoryPreviewSignals [aria-label="Fases S"]').getAttribute('aria-pressed'),'mixed');
             assert.equal(await page.evaluate(() => eventHistoryPreview.charts.every(chart => chart.options.data.find(series => series.signalKey === 'ir').axisYType === 'secondary')), true);
             await page.locator('#eventHistoryPreviewSignals [aria-label="Todas las senales de voltaje"]').click();
-            assert.deepEqual(await page.evaluate(() => [...eventHistoryPreview.signals].sort()), ['vn','vr','vs','vt']);
+            assert.deepEqual(await page.evaluate(() => [...eventHistoryPreview.signals].sort()), ['ir','vn','vr','vs','vt']);
             await page.locator('#eventHistoryPreviewSignals [aria-label="Todas las senales de voltaje"]').click();
-            assert.equal(await page.evaluate(() => eventHistoryPreview.signals.size), 4);
+            assert.deepEqual(await page.evaluate(() => [...eventHistoryPreview.signals]), ['ir']);
             await page.locator('#eventHistoryPreviewSignals [aria-label="Todas las senales de corriente"]').click();
             assert.deepEqual(await page.evaluate(() => [...eventHistoryPreview.signals].sort()), ['inn','ir','is','it']);
             assert.equal(await page.evaluate(() => eventHistoryPreview.charts.every(chart => chart.options.axisY.title === 'Corriente (A)')), true);
             await page.locator('#eventHistoryPreviewSignals [aria-label="Todas las senales de corriente"]').click();
-            assert.equal(await page.evaluate(() => eventHistoryPreview.signals.size), 4);
-            for (const phase of ['R','S','T','N']) await page.locator('#eventHistoryPreviewSignals [aria-label="Corriente '+phase+'"]').click();
+            assert.equal(await page.evaluate(() => eventHistoryPreview.signals.size), 0);
             assert.match(await page.locator('#eventHistoryPreviewSignalStatus').textContent(), /Sin senales/);
             await page.locator('#eventHistoryPreviewSignals [aria-label="Fases N"]').click();
             assert.deepEqual(await page.evaluate(() => eventHistoryPreview.charts.map(chart => chart.options.data.filter(series => series.visible).map(series => series.signalKey).sort())),
@@ -202,12 +293,15 @@ async function run() {
             assert.match(await page.locator('#eventHistoryPreviewSignalStatus').textContent(), /solo disponible en FAST/);
             assert.equal(await page.locator('#eventHistoryPreviewSignals [aria-label="Fases RST"]').count(), 0);
             await page.locator('#eventHistoryPreviewSignals [aria-label="Todas las senales de voltaje"]').click();
-            for (const phase of ['R','S','T','N']) await page.locator('#eventHistoryPreviewSignals [aria-label="Corriente '+phase+'"]').click();
+            await page.locator('#eventHistoryPreviewSignals [aria-label="Todas las senales de corriente"]').click();
             assert.equal(await page.evaluate(() => eventHistoryPreview.signals.size), 8);
             await page.evaluate(() => {
                 const chart = eventHistoryPreview.charts[1]; chart.options.legend.itemclick({dataSeries:chart.options.data[0]});
             });
-            assert.equal(await page.locator('#eventHistoryPreviewSignals [aria-label="Voltaje R"]').getAttribute('aria-pressed'), 'false');
+            assert.equal(await page.locator('#eventHistoryPreviewSignals [aria-label="Voltaje R"]').getAttribute('aria-pressed'), 'true');
+            assert.equal(await page.evaluate(() => eventHistoryPreview.charts[0].options.data[0].visible && !eventHistoryPreview.charts[1].options.data[0].visible), true);
+            await page.locator('#eventHistoryPreviewSignals [aria-label="Todas las senales de voltaje"]').click();
+            assert.equal(await page.evaluate(() => Object.keys(eventHistoryPreview.chartSignals).length), 0);
             assert.deepEqual(await page.evaluate(() => [eventHistoryPreview.charts[0].options.axisX.viewportMinimum,eventHistoryPreview.charts[0].options.axisX.viewportMaximum]), [123,456]);
             assert.equal(order.length + waveOrder.length, requestsBeforeSignals);
             const signalLayout = await page.evaluate(() => {

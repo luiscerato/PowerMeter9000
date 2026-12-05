@@ -191,7 +191,8 @@ void handleStatus(AsyncWebServerRequest* request) {
         grid.captureActive, grid.failedEvents, grid.writtenPages, wave.capturing, wave.storedCaptures, wave.occupiedSlots,
         wave.pendingLinks, wave.gaps, wave.failedWrites, wave.committed, wave.orphans, wave.droppedTriggers,
         wave.erasedBlocks, wave.actualPreMs, wave.reservedBytes, wave.enabled, settings.config.waveEnabled,
-        ready, uint32_t(fastEpoch), uint32_t(fastEpoch >> 32), uint32_t(waveEpoch), uint32_t(waveEpoch >> 32)};
+        ready, uint32_t(fastEpoch), uint32_t(fastEpoch >> 32), uint32_t(waveEpoch), uint32_t(waveEpoch >> 32),
+        grid.fastV4AtBoot, grid.fastV5AtBoot, grid.lateWaveRefs};
     static uint32_t previous[sizeof(values) / sizeof(values[0])] = {}, sequence = 0;
     static portMUX_TYPE mutex = portMUX_INITIALIZER_UNLOCKED;
     portENTER_CRITICAL(&mutex);
@@ -205,6 +206,11 @@ void handleStatus(AsyncWebServerRequest* request) {
     char buffer[768]; JsonWriter json(buffer, sizeof(buffer));
     json.objBegin(); json.objAppendUInt("seq", seq); json.objAppendUInt("cfg", settings.revision); appendSave(json, settings);
     json.objAppendBool("ready", ready);
+    if (grid.mountReadyMs) {
+        json.objAppendUInt("fastV4AtBoot", grid.fastV4AtBoot);
+        json.objAppendUInt("fastV5AtBoot", grid.fastV5AtBoot);
+    }
+    json.objAppendUInt("lateWaveRefs", grid.lateWaveRefs);
     json.objAppendUInt("last", grid.nextEventId - 1U); json.objAppendBool("busy", grid.captureActive || wave.capturing);
     json.objBegin("grid"); json.objAppendUInt("pages", grid.writtenPages); json.objAppendUInt("fail", grid.failedEvents); json.objEnd();
     json.objBegin("wave"); json.objAppendUInt("count", wave.storedCaptures); json.objAppendUInt("used", wave.occupiedSlots);

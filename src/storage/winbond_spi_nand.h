@@ -62,6 +62,7 @@ struct W25N02KvTiming {
 class W25N02Kv {
 public:
 	static constexpr uint32_t pageDataSize = 2048;
+	static constexpr uint16_t sectorDataSize = 512;
 	static constexpr uint32_t pagesPerBlock = 64;
 	static constexpr uint32_t maxBlockCount = 2048;
 	static constexpr uint32_t blockDataSize = pageDataSize * pagesPerBlock;
@@ -116,6 +117,12 @@ public:
 	bool programPage(uint32_t page, const uint8_t* data, size_t dataSize, uint8_t& status,
 		W25N02KvTiming* timing = nullptr);
 
+	// Programa 512 bytes de data en el sector ECC 0..3 de page (absoluta, W25N02KV).
+	// El llamador debe usar sectores virgenes en orden, nunca reintentar un sector dudoso
+	// y serializar la operacion con el servicio NAND. status y timing reciben estado y tiempos.
+	bool programSector(uint32_t page, uint8_t sector, const uint8_t* data, uint8_t& status,
+		W25N02KvTiming* timing = nullptr);
+
 	// Lee dataSize bytes de la pagina indicada por page.
 	bool readPage(uint32_t page, uint8_t* data, size_t dataSize, uint8_t& status,
 		W25N02KvTiming* timing = nullptr);
@@ -138,6 +145,7 @@ private:
 	static constexpr uint8_t commandReadCache = 0x03;
 	static constexpr uint8_t protectionRegister = 0xA0;
 	static constexpr uint8_t configurationRegister = 0xB0;
+	static constexpr uint8_t eccEnableMask = 0x10;
 	static constexpr uint8_t statusRegister = 0xC0;
 	static constexpr uint8_t winbondManufacturerId = 0xEF;
 	static constexpr uint16_t w25n01gvDeviceId = 0xAA21;
@@ -173,6 +181,10 @@ private:
 
 	// Transfiere page al cache interno y espera la lectura NAND.
 	bool loadPage(uint32_t page, uint8_t& status, W25N02KvTiming* timing = nullptr);
+
+	// Carga dataSize bytes de data en column y programa page; status y timing reciben el resultado.
+	bool programData(uint32_t page, uint16_t column, const uint8_t* data, size_t dataSize,
+		uint8_t& status, W25N02KvTiming* timing);
 
 	// Inicia una transaccion SPI protegida; settings selecciona frecuencia, orden y modo.
 	bool beginSpiTransaction(const SPISettings& transactionSettings, W25N02KvTiming* timing = nullptr);

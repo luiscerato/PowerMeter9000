@@ -2,14 +2,13 @@
 #include "arduino.h"
 #include <stdlib.h>
 #include <time.h>
-#include <RemoteDebug.h>
+#include "debug_log.h"
 
 // #define LOG_LOCAL_LEVEL ESP_LOGD
 // #include <esp_log.h>
 // static const char* TAG = "ui";
 
 using namespace std;
-extern RemoteDebug Debug;	//Acceso a las funciones de debugger remoto
 
 
 int32_t UI_Window::maxW = SCR_WD;  //Ancho máximo de la pantalla

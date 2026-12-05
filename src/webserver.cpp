@@ -2,9 +2,13 @@
 #include "ESPAsyncWebServer.h"
 #include "esp_system.h"
 #include <esp_heap_caps.h>
+#include <atomic>
+#include "memory_diagnostics.h"
 #include "Preferences.h"
 #include "webserver.h"
 #include "wifiUtils.h"
+#include "network_diagnostics.h"
+#include "web/data_read_channel.h"
 #include "meter.h"
 #include "meter_timing.h"
 #include "cpu_usage.h"
@@ -21,8 +25,12 @@
 #include "storage/history_read_session.h"
 #include "storage/diagnostic_read_session.h"
 #include "storage/history_recorder.h"
+#include "storage/recording_pause.h"
 #include "web/webfs_http.h"
+#include "web/consumption_http.h"
+#include "storage/consumption_runtime.h"
 #include "web/events_http.h"
+#include "web/wave_catalog_http.h"
 #include "event_settings.h"
 #include "../base/json_writer.h"
 #include <math.h>
@@ -63,7 +71,7 @@ static void addCaptureCacheIdentity(AsyncWebServerResponse* response, bool wave)
 	response->addHeader("Access-Control-Expose-Headers", "X-Capture-Identity");
 }
 // Mantiene como maximo dos descargas activas: una visible y una auxiliar.
-static constexpr uint8_t historyReadSessionCount = 2;
+static constexpr uint8_t historyReadSessionCount = 1;
 
 // Forma la identidad del historico desde RAM; buffer/size reciben MAC y generacion persistente.
 static bool historyCacheIdentity(char* buffer, size_t size)
@@ -295,6 +303,86 @@ static void appendGridEventJson(String& json, const GridEventIndexEntry& entry)
 	json += '}';
 }
 
+struct FastListQuery {
+	uint32_t from, to;
+	uint8_t limit;
+	bool last;
+};
+
+using FastListBuilder = bool (*)(const FastListQuery&, String&);
+static struct {
+	std::atomic<bool> running{false};
+	FastListQuery query{};
+	FastListBuilder build = nullptr;
+	String result;
+	uint32_t completedMs = 0;
+	uint64_t epoch = 0;
+	bool ok = false;
+} fastListJob;
+
+// Construye el listado fuera de AsyncTCP; parameter no se usa.
+static void runFastListJob(void* parameter)
+{
+	(void)parameter;
+	fastListJob.ok = fastListJob.build(fastListJob.query, fastListJob.result);
+	fastListJob.completedMs = millis();
+	fastListJob.running.store(false, std::memory_order_release);
+	releaseDataRead();
+	vTaskDelete(nullptr);
+}
+
+// Sirve o encola una consulta FAST; request no se conserva, query y build identifican el trabajo.
+static void serveFastList(AsyncWebServerRequest* request, FastListQuery query, FastListBuilder build)
+{
+	if (!fastListJob.running.load(std::memory_order_acquire)) {
+		dataReadGuard channel(request);
+		if (!channel) return;
+		uint64_t epoch = 0, waveEpoch = 0;
+		if (!storageManager.getEventCacheEpochs(epoch, waveEpoch) ||
+			storageManager.partition(StoragePartitionId::gridEvents).isFormatting()) {
+			request->send(503, "application/json", "{\"reason\":\"storage_unavailable\"}");
+			return;
+		}
+		const auto& previous = fastListJob.query;
+		const uint32_t age = millis() - fastListJob.completedMs;
+		if (fastListJob.build == build && fastListJob.epoch == epoch && age < 2000 &&
+			previous.from == query.from && previous.to == query.to &&
+			previous.limit == query.limit && previous.last == query.last) {
+			auto* response = request->beginResponse(fastListJob.ok ? 200 : 503, "application/json",
+				fastListJob.ok ? fastListJob.result : String("{\"reason\":\"fast_list_failed\"}"));
+			fastListJob.result = String();
+			fastListJob.build = nullptr;
+			response->addHeader("Cache-Control", "no-store");
+			retainDataRead();
+			request->onDisconnect([]() { releaseDataRead(); });
+			request->send(response);
+			return;
+		}
+		if (!fastListJob.build || age >= 600 || fastListJob.epoch != epoch) {
+			fastListJob.result = String();
+			if (!memoryHasRoom(5120, 24 * 1024)) {
+				request->send(503, "application/json", "{\"reason\":\"insufficient_memory\"}");
+				return;
+			}
+			fastListJob.query = query;
+			fastListJob.build = build;
+			fastListJob.epoch = epoch;
+			fastListJob.running.store(true, std::memory_order_relaxed);
+			retainDataRead();
+			if (xTaskCreate(runFastListJob, "fastList", 5120, nullptr, 1, nullptr) != pdPASS) {
+				releaseDataRead();
+				fastListJob.build = nullptr;
+				fastListJob.running.store(false, std::memory_order_release);
+				request->send(503, "application/json", "{\"reason\":\"fast_list_worker_unavailable\"}");
+				return;
+			}
+		}
+	}
+	auto* response = request->beginResponse(202, "application/json", "{\"ready\":false}");
+	response->addHeader("Cache-Control", "no-store");
+	request->send(response);
+}
+
 enum class HistoryRangeStatus : uint8_t { ready, invalid, empty };
 
 // Resuelve filtros last o from/to a un intervalo Unix concreto; request identifica la consulta recibida.
@@ -317,6 +405,101 @@ static HistoryRangeStatus resolveHistoryRange(AsyncWebServerRequest* request, ui
 		return HistoryRangeStatus::ready;
 	}
 	return hasFrom && hasTo && fromTimestamp <= toTimestamp ? HistoryRangeStatus::ready : HistoryRangeStatus::invalid;
+}
+
+struct httpHistoryPlan {
+	uint32_t from, to, last, pages, before;
+	char identity[32] = {};
+	HistoryReadPlan plan;
+	HistoryReadPlanStatus status = HistoryReadPlanStatus::ioError;
+	uint32_t completedMs = 0;
+	uint8_t activePage[HistoryFormat::pageSize];
+
+	// Retira la reserva del plan al destruirlo, incluso si se abandono la descarga.
+	~httpHistoryPlan() { untrackAllocation(this); }
+};
+
+// Libera el plan cuya pagina activa conserva el lector; owner apunta al plan transferido.
+static void releaseHttpHistoryPlan(void* owner)
+{
+	delete static_cast<httpHistoryPlan*>(owner);
+}
+
+static portMUX_TYPE historyPlanMux = portMUX_INITIALIZER_UNLOCKED;
+static httpHistoryPlan* readyHistoryPlan = nullptr;
+static std::atomic<bool> historyPlanRunning{false};
+
+// Completa el plan de job fuera de AsyncTCP y publica el resultado sin conservar el request.
+static void runHttpHistoryPlan(void* parameter)
+{
+	auto* job = static_cast<httpHistoryPlan*>(parameter);
+	job->status = storageManager.history().buildReadPlan(job->from, job->to, job->plan,
+		job->activePage, sizeof(job->activePage), job->pages, job->before);
+	job->completedMs = millis();
+	portENTER_CRITICAL(&historyPlanMux);
+	readyHistoryPlan = job;
+	portEXIT_CRITICAL(&historyPlanMux);
+	historyPlanRunning = false;
+	releaseDataRead();
+	vTaskDelete(nullptr);
+}
+
+// Descarta un resultado abandonado despues del plazo; now es el reloj monotono.
+static void expireHttpHistoryPlan(uint32_t now)
+{
+	httpHistoryPlan* expired = nullptr;
+	portENTER_CRITICAL(&historyPlanMux);
+	if (readyHistoryPlan && int32_t(now - readyHistoryPlan->completedMs) >= 15000) {
+		expired = readyHistoryPlan;
+		readyHistoryPlan = nullptr;
+	}
+	portEXIT_CRITICAL(&historyPlanMux);
+	delete expired;
+}
+
+// Informa a request que debe volver a consultar el mismo rango, sin retener la conexion.
+static void sendHistoryPlanPending(AsyncWebServerRequest* request)
+{
+	auto* response = request->beginResponse(202, "application/json", "{\"ready\":false,\"reason\":\"history_plan_pending\"}");
+	response->addHeader("Cache-Control", "no-store");
+	request->send(response);
+}
+
+// Toma el plan de from/to o lo encola; identity, pages y before fijan la generacion y el cursor.
+static httpHistoryPlan* takeHttpHistoryPlan(AsyncWebServerRequest* request, uint32_t from, uint32_t to,
+	const char* identity, uint32_t pages = 4096, uint32_t before = UINT32_MAX)
+{
+	uint32_t last = 0;
+	if (!getUint32Parameter(request, "last", last) && !request->hasParam("from")) last = 300;
+	const uint32_t now = millis();
+	portENTER_CRITICAL(&historyPlanMux);
+	auto* job = readyHistoryPlan;
+	const bool matches = job && job->last == last && (last || (job->from == from && job->to == to)) &&
+		job->pages == pages && job->before == before && !strcmp(job->identity, identity);
+	const bool reserved = job && !matches && int32_t(now - job->completedMs) < 500;
+	if (!reserved) readyHistoryPlan = nullptr;
+	portEXIT_CRITICAL(&historyPlanMux);
+	if (reserved) { sendHistoryPlanPending(request); return nullptr; }
+	if (matches && int32_t(now - job->completedMs) < 15000) return job;
+	delete job;
+	if (!memoryHasRoom(3072, sizeof(httpHistoryPlan) + 16 * 1024)) {
+		request->send(503, "application/json", "{\"reason\":\"insufficient_memory\"}");
+		return nullptr;
+	}
+	job = new (std::nothrow) httpHistoryPlan;
+	if (!job) { request->send(503); return nullptr; }
+	trackAllocation(job, sizeof(httpHistoryPlan), "historyPlan");
+	job->from = from; job->to = to; job->last = last; job->pages = pages; job->before = before;
+	snprintf(job->identity, sizeof(job->identity), "%s", identity);
+	retainDataRead();
+	historyPlanRunning = true;
+	if (xTaskCreate(runHttpHistoryPlan, "historyPlan", 3072, job, 1, nullptr) != pdPASS) {
+		historyPlanRunning = false;
+		releaseDataRead();
+		delete job;
+		request->send(503, "application/json", "{\"reason\":\"history_plan_worker_unavailable\"}");
+	} else sendHistoryPlanPending(request);
+	return nullptr;
 }
 
 // Agrega al JSON los datos de capacidad del perfil; json es destino, config el perfil y status el estado NAND.
@@ -535,12 +718,12 @@ static bool backupKeyInList(const String& key, const char* const* keys, size_t c
 // nameSpace: namespace NVS. key: clave que se desea importar.
 static BackupOptionType backupOptionType(const String& nameSpace, const String& key)
 {
-	static const char* const wifiBool[] = {"staticIp", "ap-hide", "ap-custom-ip", "ota-enabled", "time-sync", "debug-enabled", "mqtt-enabled"};
+	static const char* const wifiBool[] = {"staticIp", "ap-hide", "ap-custom-ip", "ota-enabled", "time-sync", "mqtt-enabled"};
 	static const char* const wifiSigned[] = {"wifi-mode", "time-dsttime", "time-minwest"};
 	static const char* const wifiUnsigned[] = {"time-start", "mqtt-port"};
-	static const char* const wifiStrings[] = {"sta-ssid", "sta-pass", "sta-ip", "sta-mask", "sta-gw", "sta-dns1", "sta-dns2",
+	static const char* const wifiStrings[] = {"sta-ssid", "sta-pass", "sta-ip", "sta-mask", "sta-gw", "sta-dns1", "sta-dns2", "udp-key",
 		"ap-ssid", "ap-pass", "ap-ip", "ap-mask", "ap-gw", "ota-name", "ota-pass", "time-server",
-		"debug-name", "debug-pass", "mqtt-server", "mqtt-user", "mqtt-pass"};
+		"mqtt-server", "mqtt-user", "mqtt-pass"};
 	static const char* const meterBool[] = {"dipEnabled", "swellEnabled", "overcurrent"};
 	static const char* const meterFloat[] = {"ocCurrent", "ocHyst", "rWattH", "rVarH", "rVaH",
 		"sWattH", "sVarH", "sVaH", "tWattH", "tVarH", "tVaH", "WattH", "VarH", "VaH"};
@@ -648,6 +831,7 @@ static bool validateNetworkOptions(const BackupOptionValue* values, size_t count
 		if (item.key == "mqtt-port") valid = item.unsignedValue >= 1 && item.unsignedValue <= 65535;
 		if (item.key == "mqtt-server") valid = item.text.length() < 64;
 		if (item.key == "mqtt-user" || item.key == "mqtt-pass") valid = item.text.length() < 32;
+		if (item.key == "udp-key") valid = item.text.length() >= 16 && item.text.length() <= 64;
 		if (item.key == "sta-ssid" || item.key == "ap-ssid") valid = item.text.length() <= 32;
 		if (item.key == "ap-ssid") valid &= !item.text.isEmpty();
 		if (item.key == "sta-pass" || item.key == "ap-pass") {
@@ -781,7 +965,7 @@ static void writeBackupOptions(AsyncWebServerRequest* request, const String& nam
 		if (nameSpace == "wifi-stuff") {
 			if (item.key.startsWith("sta-") || item.key.startsWith("ap-") || item.key == "staticIp" || item.key == "wifi-mode") networkServices |= 1;
 			else if (item.key.startsWith("time-") && item.key != "time-start") networkServices |= 2;
-			else restartRequired = true;
+			else if (item.key != "udp-key") restartRequired = true;
 		}
 	}
 	bool verified = writtenCount == count;
@@ -871,6 +1055,8 @@ static void handleNetworkConfigGet(AsyncWebServerRequest* request)
 		json.objAppendBool("time-sync",options.getBool("time-sync",true));
 		json.objAppendInt("time-minwest",options.getInt("time-minwest",-180));
 		json.objAppendInt("time-dsttime",options.getInt("time-dsttime",0));
+		char rescueKey[65];
+		json.objAppendBool("udpHasKey",options.getString("udp-key",rescueKey,sizeof(rescueKey))>1);
 		json.objAppendBool("staHasPass",!options.getString("sta-pass","").isEmpty());
 		json.objAppendBool("apHasPass",!options.getString("ap-pass","").isEmpty());
 		options.end();
@@ -878,6 +1064,8 @@ static void handleNetworkConfigGet(AsyncWebServerRequest* request)
 		json.objAppendBool("connected",WiFi.isConnected());
 		json.objAppendString("address",WiFi.localIP().toString().c_str());
 		json.objAppendBool("recovery",wifiRecoveryApActive());
+		json.objAppendBool("mqttRecovery",networkDiagnosticsMqttRecoveryEnabled());
+		json.objAppendBool("mqttEnabled",mqttServiceEnabled());
 		json.objAppendBool("apActive",(WiFi.getMode() & WIFI_MODE_AP)!=0);
 		json.objAppendString("apAddress",WiFi.softAPIP().toString().c_str());
 		json.objEnd();
@@ -888,7 +1076,7 @@ static void handleNetworkConfigGet(AsyncWebServerRequest* request)
 	static const char* const keys[] = {
 		"wifi-mode", "sta-ssid", "sta-pass", "staticIp", "sta-ip", "sta-mask", "sta-gw", "sta-dns1", "sta-dns2",
 		"ap-ssid", "ap-pass", "ap-hide", "ap-custom-ip", "ap-ip", "ap-mask", "ap-gw", "ota-enabled", "ota-name", "ota-pass",
-		"time-start", "time-dsttime", "time-minwest", "time-server", "time-sync", "debug-enabled", "debug-name", "debug-pass",
+		"time-start", "time-dsttime", "time-minwest", "time-server", "time-sync", "udp-key",
 		"mqtt-enabled", "mqtt-server", "mqtt-port", "mqtt-user", "mqtt-pass"
 	};
 	networkSettingsGuard guard;
@@ -971,9 +1159,11 @@ void webServerCleanupClients()
 {
 	scopeWS.cleanupClients();
 	remoteScreen.cleanupClients();
+	for (HistoryReadSession& session : historyReadSessions) session.poll();
 	static uint32_t lastSessionCleanupMs = 0;
 	if (uint32_t(millis() - lastSessionCleanupMs) < 1000U) return;
 	lastSessionCleanupMs = millis();
+	expireHttpHistoryPlan(lastSessionCleanupMs);
 	if (!diagnosticReadMutex || xSemaphoreTake(diagnosticReadMutex, 0) != pdTRUE) return;
 	for (DiagnosticReadSession& session : diagnosticReadSessions)
 		if (session.isExpired()) session.invalidate();
@@ -990,6 +1180,7 @@ void Init_WebServer()
 	debugI("Iniciando servidor web...");
 	server.reset();			//Crear el servidor web desde 0
 	webFsHttpBegin(server, storageManager);
+	consumptionHttpBegin(server, &consumptionSource());
 
 	scopeWS.onEvent(meterEvents);
 	server.addHandler(&scopeWS);
@@ -1076,6 +1267,88 @@ void Init_WebServer()
 		request->send(200, "application/json", status);
 		});
 
+	server.on("/debug/memory/snapshot", HTTP_POST, [](AsyncWebServerRequest* request) {
+		if (!requireExactPath(request, "/debug/memory/snapshot")) return;
+		const bool accepted = requestMemorySnapshot();
+		request->send(accepted ? 202 : 429, "application/json",
+			accepted ? "{\"state\":\"pending\"}" : "{\"state\":\"busy\"}");
+	});
+
+	server.on("/debug/memory/snapshot", HTTP_GET, [](AsyncWebServerRequest* request) {
+		if (!requireExactPath(request, "/debug/memory/snapshot")) return;
+		memorySnapshot snapshot{};
+		const auto state = getMemorySnapshot(snapshot);
+		char buffer[704];
+		JsonWriter json(buffer, sizeof(buffer));
+		json.objBegin();
+		json.objAppendString("state", state == memorySnapshotState::ready ? "ready" :
+			state == memorySnapshotState::pending ? "pending" : "empty");
+		if (state == memorySnapshotState::ready) {
+			json.objAppendUInt("id", snapshot.id);
+			json.objAppendUInt("uptimeMs", snapshot.uptimeMs);
+			json.objAppendUInt("elapsedUs", snapshot.elapsedUs);
+			json.objAppendUInt("allocationFailures", snapshot.allocationFailures);
+			const char* names[] = {"internal8", "dma8", "internalDefault"};
+			const memoryPoolSnapshot* pools[] = {&snapshot.internal8, &snapshot.dma8, &snapshot.internalDefault};
+			for (uint8_t i = 0; i < 3; ++i) {
+				const auto& pool = *pools[i];
+				json.objBegin(names[i]);
+				json.objAppendUInt("freeBytes", pool.freeBytes);
+				json.objAppendUInt("allocatedBytes", pool.allocatedBytes);
+				json.objAppendUInt("largestBlock", pool.largestBlock);
+				json.objAppendUInt("freeBlocks", pool.freeBlocks);
+				json.objAppendUInt("allocatedBlocks", pool.allocatedBlocks);
+				json.objAppendUInt("minimumFreeBytes", pool.minimumFreeBytes);
+				json.objEnd();
+			}
+		}
+		json.objEnd();
+		const int code = state == memorySnapshotState::empty ? 404 : state == memorySnapshotState::pending ? 202 : 200;
+		auto* response = request->beginResponse(json.valid() ? code : 500, "application/json",
+			json.valid() ? json.c_str() : "{\"error\":\"response_overflow\"}");
+		if (!response) { request->send(503); return; }
+		response->addHeader("Cache-Control", "no-store");
+		request->send(response);
+	});
+
+	server.on("/debug/memory/allocations", HTTP_GET, [](AsyncWebServerRequest* request) {
+		if (!requireExactPath(request, "/debug/memory/allocations")) return;
+		uint32_t slot = 0;
+		if (request->hasParam("slot") && (!getUint32Parameter(request, "slot", slot) || slot > UINT8_MAX)) {
+			request->send(400, "application/json", "{\"error\":\"invalid_slot\"}");
+			return;
+		}
+		trackedAllocation entries[4];
+		uint8_t count;
+		uint32_t dropped;
+		const uint8_t next = readTrackedAllocations(uint8_t(slot), entries, 4, count, dropped);
+		char buffer[960];
+		JsonWriter json(buffer, sizeof(buffer));
+		json.objBegin();
+		json.objAppendUInt("uptimeMs", millis());
+		json.objAppendUInt("next", next);
+		json.objAppendUInt("dropped", dropped);
+		json.arrBegin("active");
+		for (uint8_t i = 0; i < count; ++i) {
+			const auto& entry = entries[i];
+			json.objBegin();
+			json.objAppendString("owner", entry.owner);
+			json.objAppendString("task", entry.task);
+			json.objAppendUInt("bytes", entry.size);
+			json.objAppendUInt("sinceMs", entry.sinceMs);
+			json.objAppendUInt("free8After", entry.free8);
+			json.objAppendUInt("freeDma8After", entry.freeDma8);
+			json.objEnd();
+		}
+		json.arrEnd();
+		json.objEnd();
+		auto* response = request->beginResponse(json.valid() ? 200 : 500, "application/json",
+			json.valid() ? json.c_str() : "{\"error\":\"response_overflow\"}");
+		if (!response) { request->send(503); return; }
+		response->addHeader("Cache-Control", "no-store");
+		request->send(response);
+	});
+
 	server.on("/debug/recent", HTTP_GET, [](AsyncWebServerRequest* request) {
 		if (!requireExactPath(request, "/debug/recent")) return;
 		uint32_t after = 0, before = 0, requestedCount = 16;
@@ -1140,6 +1413,8 @@ void Init_WebServer()
 
 	server.on("/debug/nand", HTTP_GET, [](AsyncWebServerRequest* request) {
 		if (!requireExactPath(request, "/debug/nand")) return;
+		dataReadGuard channel(request);
+		if (!channel) return;
 		uint32_t countValue = 16, blockValue = 0, pageValue = 0, offsetValue = 0;
 		uint32_t anchorBlockValue = 0, anchorPageValue = 0;
 		const bool hasCount = getUint32Parameter(request, "count", countValue);
@@ -1160,7 +1435,7 @@ void Init_WebServer()
 			request->send(400, "application/json", "{\"error\":\"invalid_cursor_or_count\"}");
 			return;
 		}
-		if (!diagnosticReadMutex || xSemaphoreTake(diagnosticReadMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
+		if (!diagnosticReadMutex || xSemaphoreTake(diagnosticReadMutex, 0) != pdTRUE) {
 			request->send(503, "application/json", "{\"error\":\"diagnostic_reader_unavailable\"}");
 			return;
 		}
@@ -1263,6 +1538,8 @@ void Init_WebServer()
 			return;
 		}
 		bool done = false;
+		dataReadGuard channel(request);
+		if (!channel) { xSemaphoreGive(diagnosticReadMutex); return; }
 		const bool started = continuing
 			? session->beginPrevious(storageManager.diagnostics(), token, uint16_t(before), done)
 			: session->beginLatest(diagnosticLogger, storageManager.diagnostics(),
@@ -1281,7 +1558,8 @@ void Init_WebServer()
 			session->contentLength(), [session, sessionId](uint8_t* data, size_t capacity, size_t offset) -> size_t {
 				return session->copyChunk(data, capacity, offset, sessionId);
 			});
-		request->onDisconnect([session, sessionId]() { session->cancel(sessionId); });
+		retainDataRead();
+		request->onDisconnect([session, sessionId]() { session->cancel(sessionId); releaseDataRead(); });
 		response->addHeader("Cache-Control", "no-store");
 		request->send(response);
 	});
@@ -1436,6 +1714,31 @@ void Init_WebServer()
 		request->send(200, "application/json", response);
 		});
 
+	server.on("/recording/maintenance", HTTP_GET | HTTP_POST, [](AsyncWebServerRequest* request) {
+		if (!requireExactPath(request, "/recording/maintenance")) return;
+		if (request->method() == HTTP_POST) {
+			// Un formulario de otro sitio no puede adjuntar esta cabecera; no se habilita por CORS.
+			if (!request->hasHeader("X-PowerMeter-Maintenance") ||
+				request->getHeader("X-PowerMeter-Maintenance")->value() != "1") {
+				request->send(403, "application/json", "{\"error\":\"maintenance_header_required\"}");
+				return;
+			}
+			const auto* param = request->getParam("paused", true);
+			if (!param || (param->value() != "1" && param->value() != "0")) {
+				request->send(400, "application/json", "{\"error\":\"invalid_pause\"}");
+				return;
+			}
+			if (!setRecordingPaused(param->value() == "1")) {
+				request->send(503, "application/json", "{\"error\":\"pause_not_saved\"}");
+				return;
+			}
+		}
+		auto* response = request->beginResponse(200, "application/json",
+			isRecordingPaused() ? "{\"paused\":true}" : "{\"paused\":false}");
+		response->addHeader("Cache-Control", "no-store");
+		request->send(response);
+		});
+
 	server.on("/storage/test", HTTP_POST, [](AsyncWebServerRequest* request) {
 		if (!requireExactPath(request, "/storage/test")) return;
 		if (!flashDetected) {
@@ -1573,6 +1876,8 @@ void Init_WebServer()
 	// Mantener antes de /storage: el servidor tambien hace coincidir rutas por prefijo.
 	server.on("/storage/test-download", HTTP_GET, [](AsyncWebServerRequest* request) {
 		if (!requireExactPath(request, "/storage/test-download")) return;
+		dataReadGuard channel(request);
+		if (!channel) return;
 		StorageManagerStatus status;
 		storageManager.getStatus(status);
 		const size_t defaultSize = 3U * 1024U * 1024U;
@@ -1590,7 +1895,8 @@ void Init_WebServer()
 			[sessionId](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {
 				return nandReadSession.copyChunk(buffer, maxLen, index, sessionId);
 			});
-		request->onDisconnect([sessionId]() { nandReadSession.cancel(sessionId); });
+		retainDataRead();
+		request->onDisconnect([sessionId]() { nandReadSession.cancel(sessionId); releaseDataRead(); });
 		response->addHeader("Content-Disposition", "attachment; filename=nand-history-test.bin");
 		response->addHeader("Cache-Control", "no-store");
 		request->send(response);
@@ -1880,6 +2186,9 @@ void Init_WebServer()
 		StorageManagerStatus status;
 		storageManager.getStatus(status);
 		if (request->hasParam("from") || request->hasParam("to") || request->hasParam("last")) {
+			if (historyPlanRunning) { sendHistoryPlanPending(request); return; }
+			dataReadGuard channel(request);
+			if (!channel) return;
 			if (status.state != StorageState::ready) {
 				request->send(503, "application/json", "{\"schemaVersion\":1,\"ok\":false,\"reason\":\"storage_unavailable\"}");
 				return;
@@ -1892,15 +2201,12 @@ void Init_WebServer()
 					"{\"schemaVersion\":1,\"ok\":false,\"reason\":\"invalid_time_range\"}");
 				return;
 			}
-			uint8_t* activeSnapshot = new (std::nothrow) uint8_t[HistoryFormat::pageSize];
-			if (!activeSnapshot) {
-				request->send(503, "application/json", "{\"schemaVersion\":1,\"ok\":false,\"reason\":\"insufficient_memory\"}");
-				return;
-			}
-			HistoryReadPlan plan;
-			const HistoryReadPlanStatus planStatus = storageManager.history().buildReadPlan(fromTimestamp, toTimestamp, plan,
-				activeSnapshot, HistoryFormat::pageSize);
-			delete[] activeSnapshot;
+			char identity[32] = {};
+			if (!historyCacheIdentity(identity, sizeof(identity))) { request->send(503); return; }
+			std::unique_ptr<httpHistoryPlan> job(takeHttpHistoryPlan(request, fromTimestamp, toTimestamp, identity));
+			if (!job) return;
+			const auto& plan = job->plan;
+			const auto planStatus = job->status;
 			if (planStatus != HistoryReadPlanStatus::ready) {
 				const char* reason = planStatus == HistoryReadPlanStatus::noData ? "history_empty_in_range" :
 					planStatus == HistoryReadPlanStatus::rangeTooLarge ? "range_too_large" : "history_read_failed";
@@ -1917,9 +2223,9 @@ void Init_WebServer()
 			const uint32_t validPages = plan.storedPageCount + (plan.includesActivePage ? 1U : 0U);
 			const uint32_t skippedPages = plan.physicalPageCount - plan.storedPageCount;
 			String json = "{\"schemaVersion\":1,\"from\":";
-			json += fromTimestamp;
+			json += job->from;
 			json += ",\"to\":";
-			json += toTimestamp;
+			json += job->to;
 			json += ",\"searchElapsedUs\":";
 			json += plan.searchElapsedUs;
 			json += ",\"searchHeaderReads\":";
@@ -1987,6 +2293,9 @@ void Init_WebServer()
 
 	server.on("/history/data", HTTP_GET, [](AsyncWebServerRequest* request) {
 		if (!requireExactPath(request, "/history/data")) return;
+		if (historyPlanRunning) { sendHistoryPlanPending(request); return; }
+		dataReadGuard channel(request);
+		if (!channel) return;
 		if (request->hasParam("bg")) {
 			bool busy = scopeWS.count() || nandReadSession.isActive();
 			for (auto& reader : historyReadSessions) busy = busy || !reader.isAvailable();
@@ -2022,16 +2331,12 @@ void Init_WebServer()
 			request->send(429, "application/json", "{\"schemaVersion\":1,\"ok\":false,\"reason\":\"too_many_history_downloads\"}");
 			return;
 		}
-		uint8_t* activeSnapshot = new (std::nothrow) uint8_t[HistoryFormat::pageSize];
-		if (!activeSnapshot) {
-			request->send(503, "application/json", "{\"schemaVersion\":1,\"ok\":false,\"reason\":\"insufficient_memory\"}");
-			return;
-		}
-		HistoryReadPlan plan;
-		const HistoryReadPlanStatus planStatus = storageManager.history().buildReadPlan(fromTimestamp, toTimestamp, plan,
-			activeSnapshot, HistoryFormat::pageSize, maxPages, beforeSequence);
+		std::unique_ptr<httpHistoryPlan> job(takeHttpHistoryPlan(request, fromTimestamp, toTimestamp, identity,
+			maxPages, beforeSequence));
+		if (!job) return;
+		const HistoryReadPlan plan = job->plan;
+		const auto planStatus = job->status;
 		if (planStatus != HistoryReadPlanStatus::ready) {
-			delete[] activeSnapshot;
 			const char* reason = planStatus == HistoryReadPlanStatus::noData ? "history_empty_in_range" :
 				planStatus == HistoryReadPlanStatus::rangeTooLarge ? "range_too_large" : "history_read_failed";
 			request->send(planStatus == HistoryReadPlanStatus::noData ? 404 :
@@ -2039,23 +2344,27 @@ void Init_WebServer()
 				String("{\"schemaVersion\":1,\"ok\":false,\"reason\":\"") + reason + "\"}");
 			return;
 		}
-		if (!session->begin(storageManager.partition(StoragePartitionId::history), plan, activeSnapshot)) {
-			delete[] activeSnapshot;
+		const bool keepPlan = plan.includesActivePage;
+		const uint32_t responseFrom = job->from, responseTo = job->to;
+		auto* snapshotOwner = keepPlan ? job.release() : nullptr;
+		if (!session->begin(storageManager.partition(StoragePartitionId::history), plan,
+			keepPlan ? snapshotOwner->activePage : job->activePage, snapshotOwner,
+			keepPlan ? releaseHttpHistoryPlan : nullptr)) {
 			request->send(503, "application/json", "{\"schemaVersion\":1,\"ok\":false,\"reason\":\"history_session_unavailable\"}");
 			return;
 		}
-		delete[] activeSnapshot;
 		const size_t dataSize = size_t(plan.physicalPageCount + (plan.includesActivePage ? 1U : 0U)) * HistoryFormat::pageSize;
 		const uint32_t sessionId = session->getId();
 		AsyncWebServerResponse* response = request->beginResponse("application/octet-stream", dataSize,
 			[session, sessionId](uint8_t* buffer, size_t maxLength, size_t offset) -> size_t {
 				return session->copyChunk(buffer, maxLength, offset, sessionId);
 			});
-		request->onDisconnect([session, sessionId]() { session->cancel(sessionId); });
+		retainDataRead();
+		request->onDisconnect([session, sessionId]() { session->cancel(sessionId); releaseDataRead(); });
 		response->addHeader("Content-Disposition", "attachment; filename=power-meter-history.bin");
 		response->addHeader("Cache-Control", "no-store");
-		response->addHeader("X-History-From", String(fromTimestamp));
-		response->addHeader("X-History-To", String(toTimestamp));
+		response->addHeader("X-History-From", String(responseFrom));
+		response->addHeader("X-History-To", String(responseTo));
 		response->addHeader("X-History-Page-Size", String(HistoryFormat::pageSize));
 		response->addHeader("X-History-Identity", identity);
 		response->addHeader("X-History-First-Sequence", String(plan.firstSequence));
@@ -2072,9 +2381,10 @@ void Init_WebServer()
 		StorageManagerStatus status;
 		storageManager.getStatus(status);
 		GridEventCatalog catalog;
-		storageManager.gridEvents().getCatalog(catalog);
+		const bool ready = status.state == StorageState::ready && status.gridEvents.enabled &&
+			storageManager.gridEvents().getCatalog(catalog);
 		String json = "{\"schemaVersion\":1,\"ready\":";
-		json += status.state == StorageState::ready && status.gridEvents.enabled ? "true" : "false";
+		json += ready ? "true" : "false";
 		json += ",\"pageSize\":";
 		json += GridEventFormat::pageSize;
 		json += ",\"partitionBytes\":";
@@ -2096,7 +2406,7 @@ void Init_WebServer()
 		json += ",\"dropped\":";
 		json += status.gridStore.droppedRecords;
 		json += "}";
-		AsyncWebServerResponse* response = request->beginResponse(200, "application/json", json);
+		auto* response = request->beginResponse(200, "application/json", json);
 		response->addHeader("Cache-Control", "no-store");
 		request->send(response);
 		});
@@ -2114,14 +2424,44 @@ void Init_WebServer()
 		auto* response = request->beginResponse(200, "application/json", json);
 		response->addHeader("Cache-Control", "no-store"); request->send(response);
 	});
+	waveCatalogHttpBegin(server);
+	server.on("/wave-events/refs", HTTP_GET, [](AsyncWebServerRequest* request) {
+		if (!requireExactPath(request, "/wave-events/refs")) return;
+		uint64_t epoch = 0, fastEpoch = 0, waveEpoch = 0;
+		uint32_t id = 0;
+		if (request->params() != 2 || !getUint32Parameter(request, "waveId", id) || !id ||
+			!getUint64Parameter(request, "epoch", epoch) || !epoch) {
+			request->send(400, "application/json", "{\"error\":\"invalid_query\"}"); return;
+		}
+		waveIndexEntry entry;
+		const auto state = storageManager.waveEvents().locate(id, entry);
+		if (!storageManager.getEventCacheEpochs(fastEpoch, waveEpoch) || waveEpoch != epoch ||
+			(state != waveIndexStatus::ready && state != waveIndexStatus::pending)) {
+			request->send(404, "application/json", "{\"error\":\"wave_not_available\"}"); return;
+		}
+		if (state == waveIndexStatus::pending) {
+			auto* response = request->beginResponse(202, "application/json", "{\"ready\":false}");
+			response->addHeader("Cache-Control", "no-store"); request->send(response); return;
+		}
+		char json[112];
+		snprintf(json, sizeof(json), "{\"id\":%lu,\"block\":%u,\"page\":%u,\"version\":%u}",
+			(unsigned long)entry.id, entry.block, entry.page, entry.version);
+		auto* response = request->beginResponse(200, "application/json", json);
+		response->addHeader("Cache-Control", "no-store"); request->send(response);
+	});
 	server.on("/wave-events/data", HTTP_GET, [](AsyncWebServerRequest* request) {
 		if (!requireExactPath(request, "/wave-events/data")) return;
+		dataReadGuard channel(request);
+		if (!channel) return;
 		uint32_t block = 0, id = 0, page = 0, formatVersion = 0;
 		const bool legacyRequest = request->params() == 2;
 		const bool baseParamsValid = getUint32Parameter(request, "block", block) && getUint32Parameter(request, "waveId", id);
 		const bool layoutParamsValid = legacyRequest ||
 			(getUint32Parameter(request, "page", page) && getUint32Parameter(request, "version", formatVersion));
-		if (!baseParamsValid || !layoutParamsValid || (!legacyRequest && request->params() != 4) ||
+		const bool hasEpoch = request->hasParam("epoch");
+		uint64_t epoch = 0;
+		if (!baseParamsValid || !layoutParamsValid || (!legacyRequest && request->params() != (hasEpoch ? 5 : 4)) ||
+			(hasEpoch && (!getUint64Parameter(request, "epoch", epoch) || !epoch)) ||
 			block >= 320 || !id || (page != 0 && page != 32) ||
 			(formatVersion != waveEventFormat::legacyVersion && formatVersion != waveEventFormat::version)) {
 			request->send(400, "text/plain", "invalid_query"); return;
@@ -2132,6 +2472,10 @@ void Init_WebServer()
 		if (nandReadSession.isActive() || !store.pin(uint16_t(block), uint8_t(page), id, uint8_t(formatVersion))) {
 			request->send(409, "text/plain", "wave_unavailable_or_busy"); return;
 		}
+		uint64_t fastEpoch = 0, waveEpoch = 0;
+		if (hasEpoch && (!storageManager.getEventCacheEpochs(fastEpoch, waveEpoch) || waveEpoch != epoch)) {
+			store.unpin(); request->send(404, "text/plain", "wave_generation_changed"); return;
+		}
 		const uint32_t pageCount = formatVersion == waveEventFormat::legacyVersion ? 64 : 32;
 		const size_t contentLength = size_t(pageCount) * 2048;
 		if (!nandReadSession.begin(storageManager.partition(StoragePartitionId::waveEvents), uint16_t(block), uint8_t(page), pageCount,
@@ -2141,13 +2485,16 @@ void Init_WebServer()
 		const uint32_t sessionId = nandReadSession.getId();
 		AsyncWebServerResponse* response = request->beginResponse("application/octet-stream", contentLength,
 			[sessionId](uint8_t* buffer, size_t length, size_t offset) -> size_t { return nandReadSession.copyChunk(buffer, length, offset, sessionId); });
-		request->onDisconnect([sessionId]() { nandReadSession.cancel(sessionId); });
+		retainDataRead();
+		request->onDisconnect([sessionId]() { nandReadSession.cancel(sessionId); releaseDataRead(); });
 		response->addHeader("Cache-Control", "no-store");
 		addCaptureCacheIdentity(response, true);
 		request->send(response);
 	});
 	server.on("/wave-events", HTTP_GET, [](AsyncWebServerRequest* request) {
 		if (!requireExactPath(request, "/wave-events")) return;
+		dataReadGuard channel(request);
+		if (!channel) return;
 		uint32_t eventId = 0;
 		uint64_t unixUs = 0;
 		if (!getUint32Parameter(request, "eventId", eventId) || !eventId ||
@@ -2190,10 +2537,10 @@ void Init_WebServer()
 		const uint16_t requested = settings.config.preMs; const bool saveEnabled = settings.config.waveEnabled;
 		const uint8_t pointMask = settings.config.waveMask;
 		char json[720];
-		snprintf(json, sizeof(json), "{\"preMs\":%u,\"actualPreMs\":%u,\"reservedBytes\":%lu,\"enabled\":%s,\"capturing\":%s,"
+		snprintf(json, sizeof(json), "{\"preMs\":%u,\"actualPreMs\":%u,\"triggerConfirmMs\":%u,\"reservedBytes\":%lu,\"enabled\":%s,\"capturing\":%s,"
 			"\"captures\":%lu,\"committed\":%lu,\"orphans\":%lu,\"gaps\":%lu,\"droppedTriggers\":%lu,"
 			"\"failedWrites\":%lu,\"erasedBlocks\":%u,\"pendingLinks\":%lu,\"publishedSlices\":%lu,\"wordHeapBytes\":%lu,\"stackFreeBytes\":%u,\"saveEnabled\":%s,\"occupiedSlots\":%u,\"totalSlots\":%u,\"storedCaptures\":%u,\"pointMask\":%u}", requested,
-			metrics.actualPreMs, (unsigned long)metrics.reservedBytes, metrics.enabled ? "true" : "false", metrics.capturing ? "true" : "false",
+			metrics.actualPreMs, unsigned(waveConfirmMs), (unsigned long)metrics.reservedBytes, metrics.enabled ? "true" : "false", metrics.capturing ? "true" : "false",
 			(unsigned long)metrics.captures, (unsigned long)metrics.committed, (unsigned long)metrics.orphans, (unsigned long)metrics.gaps,
 			(unsigned long)metrics.droppedTriggers, (unsigned long)metrics.failedWrites, metrics.erasedBlocks,
 			(unsigned long)metrics.pendingLinks, (unsigned long)metrics.publishedSlices, (unsigned long)metrics.wordHeapBytes, metrics.stackFreeBytes,
@@ -2206,6 +2553,8 @@ void Init_WebServer()
 	});
 	server.on("/grid-events/data", HTTP_GET, [](AsyncWebServerRequest* request) {
 		if (!requireExactPath(request, "/grid-events/data")) return;
+		dataReadGuard channel(request);
+		if (!channel) return;
 		StorageManagerStatus status;
 		storageManager.getStatus(status);
 		if (status.state != StorageState::ready) {
@@ -2218,6 +2567,10 @@ void Init_WebServer()
 			return;
 		}
 		GridEventIndexEntry entry;
+		if (fastListJob.running.load(std::memory_order_acquire) || nandReadSession.isActive()) {
+			request->send(429, "application/json", "{\"reason\":\"grid_download_busy\"}");
+			return;
+		}
 		if (!storageManager.gridEvents().findEntry(eventId, entry)) {
 			request->send(404, "application/json", "{\"schemaVersion\":1,\"ok\":false,\"reason\":\"event_not_found\"}");
 			return;
@@ -2230,7 +2583,8 @@ void Init_WebServer()
 		const uint32_t sessionId = nandReadSession.getId();
 		AsyncWebServerResponse* response = request->beginResponse("application/octet-stream", size,
 			[sessionId](uint8_t* buffer, size_t maxLength, size_t offset) -> size_t { return nandReadSession.copyChunk(buffer, maxLength, offset, sessionId); });
-		request->onDisconnect([sessionId]() { nandReadSession.cancel(sessionId); });
+		retainDataRead();
+		request->onDisconnect([sessionId]() { nandReadSession.cancel(sessionId); releaseDataRead(); });
 		response->addHeader("Content-Disposition", "attachment; filename=power-meter-grid-event-" + String(eventId) + ".bin");
 		response->addHeader("Cache-Control", "no-store");
 		addCaptureCacheIdentity(response, false);
@@ -2261,14 +2615,13 @@ void Init_WebServer()
 		if (hasLast && !last) last = 64;
 		if (hasLast) { fromId = 0; toId = 0; }
 		else if (fromId > toId) { request->send(200, "application/json", "{\"schemaVersion\":1,\"events\":[]}"); return; }
-		GridEventIndexEntry* entries = new (std::nothrow) GridEventIndexEntry[64];
-		if (!entries) {
-			request->send(503, "application/json", "{\"schemaVersion\":1,\"ok\":false,\"reason\":\"insufficient_memory\"}");
-			return;
-		}
+		const uint8_t limit = hasLast ? uint8_t(min<uint32_t>(last, 64)) : uint8_t(min<uint32_t>(toId - fromId, 63) + 1);
+		serveFastList(request, {fromId, toId, limit, hasLast}, [](const FastListQuery& query, String& json) {
+		GridEventIndexEntry* entries = new (std::nothrow) GridEventIndexEntry[query.limit];
+		if (!entries) return false;
 		GridEventCatalog catalog;
-		const uint8_t count = storageManager.gridEvents().getEntries(fromId, toId, hasLast, entries, 64, catalog);
-		String json = "{\"schemaVersion\":1,\"eventCount\":";
+		const uint8_t count = storageManager.gridEvents().getEntries(query.from, query.to, query.last, entries, query.limit, catalog);
+		json = "{\"schemaVersion\":1,\"eventCount\":";
 		json += catalog.eventCount;
 		json += ",\"oldestId\":";
 		json += catalog.oldestId;
@@ -2281,7 +2634,8 @@ void Init_WebServer()
 		}
 		json += "]}";
 		delete[] entries;
-		request->send(200, "application/json", json);
+		return true;
+		});
 		});
 
 
@@ -2306,6 +2660,16 @@ void Init_WebServer()
 		response->addHeader("Cache-Control", "no-store"); request->send(response);
 	});
 	server.on("/network/config", HTTP_POST, handleNetworkConfigPost);
+	server.on("/network/mqtt-recovery", HTTP_POST, [](AsyncWebServerRequest* request) {
+		if (!requireExactPath(request, "/network/mqtt-recovery")) return;
+		const auto* header = request->getHeader("X-PowerMeter-Maintenance");
+		if (!header || header->value() != "1") { request->send(403); return; }
+		const auto* param = request->getParam("enabled", true);
+		if (!param || (param->value() != "0" && param->value() != "1")) { request->send(400); return; }
+		if (!networkDiagnosticsSetMqttRecovery(param->value() == "1")) { request->send(503); return; }
+		request->send(200, "application/json",
+			networkDiagnosticsMqttRecoveryEnabled() ? "{\"enabled\":true}" : "{\"enabled\":false}");
+	});
 	server.on("/network/apply", HTTP_POST, [](AsyncWebServerRequest* request) {
 		if (!requireExactPath(request, "/network/apply")) return;
 		if (request->params() != 1 || !request->hasParam("services", true)) { request->send(400); return; }
@@ -2525,12 +2889,17 @@ void getStatus(String& str) {
 	const uint32_t readBytesPerSecond = recentActive ? nandRateBytesPerSecond(storageStatus.ioMetrics.recentReadBytes, recentAgeUs) : 0;
 	const uint32_t writeBytesPerSecond = recentActive ? nandRateBytesPerSecond(storageStatus.ioMetrics.recentWrittenBytes, recentAgeUs) : 0;
 	int16_t cpu[2]; cpuUsageRead(cpu);
-	char data[400]; JsonWriter json(data, sizeof(data));
+	char data[480]; JsonWriter json(data, sizeof(data));
 	json.objBegin();
 	json.objAppendString("ssid", getWiFiSSID().c_str());
 	json.objAppendInt("rssi", getWiFiRSSI());
 	json.objAppendString("ip", WiFi.localIP().toString().c_str());
 	json.objAppendUInt("heap", ESP.getHeapSize()); json.objAppendUInt("free", ESP.getFreeHeap());
+	json.objAppendUInt("largest", heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+	if (storageStatus.gridStore.mountReadyMs) {
+		json.objAppendUInt("fastV4AtBoot", storageStatus.gridStore.fastV4AtBoot);
+		json.objAppendUInt("fastV5AtBoot", storageStatus.gridStore.fastV5AtBoot);
+	}
 	json.objBegin("nand");
 	json.objAppendUInt("readBytesPerSecond", readBytesPerSecond);
 	json.objAppendUInt("writeBytesPerSecond", writeBytesPerSecond); json.objEnd();

@@ -114,6 +114,10 @@ private:
 	uint8_t completionQueueData[2 * sizeof(NandIoResult)] = {};
 	uint8_t headerBuffer[HistoryFormat::headerSize] = {};
 	uint8_t planHeaderBuffer[HistoryFormat::headerSize] = {};
+	bool planHeaderPending = false;
+	bool planIoFailed = false;
+	uint32_t planStartedMs = 0;
+	nandReadTicket planReadTicket;
 	StaticQueue_t planQueueStorage;
 	uint8_t planQueueData[sizeof(NandIoResult)] = {};
 	QueueHandle_t planQueue = nullptr;

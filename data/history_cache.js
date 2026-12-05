@@ -127,7 +127,7 @@ function verifyHistoryCacheChunk(entry, buffer) {
 }
 
 // Valida paginas, CRC y secuencias de un bloque; buffer contiene paginas fisicas alineadas de 2 KiB.
-function inspectHistoryCacheChunk(buffer) {
+function inspectHistoryCacheChunk(buffer, allowEmpty = false) {
     if (!buffer.byteLength || buffer.byteLength % 2048) throw Error('Descarga historica incompleta.');
     const pages = [], bytes = new Uint8Array(buffer);
     for (let offset = 0; offset < bytes.length; offset += 2048) {
@@ -139,20 +139,30 @@ function inspectHistoryCacheChunk(buffer) {
             view.getUint16(16,true) !== historyCrc16(page,16) || view.getUint16(18,true) !== historyCrc16(page.subarray(20),count * size)) throw Error('CRC o formato historico invalido; no se reemplazo la cache.');
         pages.push({offset, sequence: readHistory24(page,4), from: start, to: start + (count - 1) * period / 10});
     }
-    if (!pages.length) throw Error('El bloque no contiene paginas historicas validas.');
+    if (!pages.length && !allowEmpty) throw Error('El bloque no contiene paginas historicas validas.');
     return pages;
 }
 
 // Consulta HTTP con timeout y cancelacion; path es relativo, signal cancela y binary conserva cabeceras.
 async function historyCacheRequest(path, signal, binary = false) {
+    if (binary && typeof queueDeviceRead === "function")
+        return queueDeviceRead(signal, () => readHistoryCacheResponse(path, signal, binary));
+    return readHistoryCacheResponse(path, signal, binary);
+}
+
+// Lee path completo; signal cancela y binary conserva las cabeceras de la respuesta.
+async function readHistoryCacheResponse(path, signal, binary) {
     const controller = new AbortController(), cancel = () => controller.abort();
     const timer = setTimeout(cancel, 45000);
     signal?.addEventListener('abort', cancel, {once: true});
     if (signal?.aborted) cancel();
     try {
-        const response = await fetch(board.IP + path, {cache: 'no-store', signal: controller.signal});
+        const read = binary && typeof fetchHistoryResponse === "function" ? fetchHistoryResponse : fetch;
+        const response = await read(board.IP + path, {cache: 'no-store', signal: controller.signal});
         if (!response.ok) {
-            const error = Error('Historico: HTTP ' + response.status); error.status = response.status;
+            const error = Error(response.status === 503 && response.headers?.get("Retry-After") ?
+                "Medidor ocupado con otra descarga. Volvé a intentar." : 'Historico: HTTP ' + response.status);
+            error.status = response.status;
             try {error.reason = (await response.json()).reason;} catch (_) {}
             throw error;
         }
@@ -195,14 +205,21 @@ async function getHistoryCacheChunk(scope, from, to, before, signal, force = fal
     if (!historyCache.foreground) query.set('bg','1');
     if (before != null) query.set('before',before);
     const result = await historyCacheRequest('/history/data?' + query, signal, true);
-    if (result.identity !== scope.identity || result.buffer.byteLength !== result.pages * 2048 || result.pages > pages || !Number.isInteger(result.first))
+    if (result.identity !== scope.identity || result.buffer.byteLength !== result.pages * 2048 || !result.pages ||
+        result.pages > pages || !Number.isInteger(result.first))
         throw Error('El almacenamiento cambio durante la descarga.');
-    const valid = inspectHistoryCacheChunk(result.buffer);
-    if (valid.length !== result.pages || valid.some(page => page.sequence !== ((result.first + page.offset / 2048) & 0xFFFFFF)))
+    const valid = inspectHistoryCacheChunk(result.buffer, true);
+    if (valid.some(page => page.sequence !== ((result.first + page.offset / 2048) & 0xFFFFFF)))
         throw Error('Las paginas historicas cambiaron durante la lectura; vuelva a consultar.');
     const entry = {key: JSON.stringify([scope.identity,result.first,result.pages]), identity: scope.identity,
-        from: valid[0].from, to, first: result.first, last: (result.first + result.pages - 1) & 0xFFFFFF,
+        from: valid[0]?.from ?? to, to, first: result.first, last: (result.first + result.pages - 1) & 0xFFFFFF,
         bytes: result.buffer.byteLength, storedAt: Date.now(), usedAt: Date.now()};
+    const gaps = result.pages - valid.length;
+    if (gaps) {
+        // Servidas como FF: se muestran las paginas buenas, pero no sustituye una copia definitiva.
+        if (!historyCache.foreground) throw Error('Hay paginas historicas sin datos; no se guardo ese bloque en cache.');
+        return {entry, buffer: result.buffer, gaps};
+    }
     const previous = entries.find(item => item.key === entry.key);
     await trimHistoryCache(Math.max(0, entry.bytes - (previous?.bytes || 0)));
     await historyCacheTransaction(['chunks','metadata'], 'readwrite', tx => {
@@ -222,7 +239,7 @@ function pauseHistoryCacheRequest(holdMs = 1500) {
 // Indica si el fondo debe ceder por vista, descargas o interaccion; sin parametros.
 function historyCacheBusy() {
     return document.hidden || historyCache.foreground || Date.now() < historyCache.holdUntil ||
-        ['scopePage','qualityPage','gridEvents','eventHistory','history','logs'].includes(typeof showAppPage === 'function' ? showAppPage.current : '') ||
+        ['scopePage','qualityPage','gridEvents','eventHistory','history','consumption','waveCatalog','logs'].includes(typeof showAppPage === 'function' ? showAppPage.current : '') ||
         (typeof settingsBackupBusy !== 'undefined' && settingsBackupBusy);
 }
 
@@ -279,24 +296,28 @@ async function syncHistoryCache() {
     }
 }
 
-// Consulta un periodo usando la misma cache del fondo; from/to son Unix segundos, los buffers se decodifican solo al visualizar.
-async function loadCachedHistoryRange(from, to) {
+// Consulta from/to en Unix segundos con la cache compartida; signal cancela solo esta consulta.
+async function loadCachedHistoryRange(from, to, signal) {
     pauseHistoryCacheRequest(); ++historyCache.foreground;
+    historyCache.rangeGaps = 0;
     const pending = historyCache.task;
     try {
         await pending;
-        const scope = await historyCacheScope(null,true), chunks = [], seen = new Set();
+        signal?.throwIfAborted();
+        const scope = await historyCacheScope(signal,true), chunks = [], seen = new Set();
         let loadedBytes = 0;
         let cursor = Math.min(to,scope.committedTo), before = null;
         if (scope.committedPages && cursor >= from) {
             for (let count=0; count<10000; ++count) {
                 let result;
-                try {result = await getHistoryCacheChunk(scope,from,cursor,before,null);}
+                signal?.throwIfAborted();
+                try {result = await getHistoryCacheChunk(scope,from,cursor,before,signal);}
                 catch (error) {if (error.status === 404) break; throw error;}
                 if (seen.has(result.entry.key)) throw Error('El cursor historico no avanzo.');
                 loadedBytes += result.buffer.byteLength;
                 if (loadedBytes > 16 * 1048576) throw Error('El periodo es demasiado grande para graficarlo completo. Reduzca las fechas; los bloques descargados quedan en cache.');
                 seen.add(result.entry.key); chunks.push(result.buffer);
+                historyCache.rangeGaps += result.gaps || 0;
                 setHistoryStatus('Leyendo historico: ' + chunks.length + ' bloques; ' + historyCache.hits + ' reutilizados.');
                 if (result.entry.from <= from || result.entry.from <= scope.oldestTimestamp) break;
                 cursor = result.entry.from; before = (result.entry.first - 1) & 0xFFFFFF;
@@ -304,11 +325,12 @@ async function loadCachedHistoryRange(from, to) {
         }
         // La pagina en curso se consulta aparte y nunca se fija como cache definitiva.
         if (to >= scope.committedTo) {
-            try {chunks.push((await historyCacheRequest('/history/data?' + new URLSearchParams({from: String(Math.max(from,scope.committedTo)),to: String(to),identity: scope.identity}),null,true)).buffer);}
+            try {chunks.push((await historyCacheRequest('/history/data?' + new URLSearchParams({from: String(Math.max(from,scope.committedTo)),to: String(to),identity: scope.identity}),signal,true)).buffer);}
             catch (error) {if (error.status !== 404) throw error;}
         }
+        signal?.throwIfAborted();
         const pages = new Map();
-        for (const buffer of chunks) for (const page of inspectHistoryCacheChunk(buffer)) {
+        for (const buffer of chunks) for (const page of inspectHistoryCacheChunk(buffer, true)) {
             const bytes = new Uint8Array(buffer,page.offset,2048), old = pages.get(page.sequence);
             if (!old || new DataView(bytes.buffer,bytes.byteOffset).getUint16(12,true) >= new DataView(old.buffer,old.byteOffset).getUint16(12,true)) pages.set(page.sequence,bytes);
         }
@@ -321,7 +343,7 @@ async function loadCachedHistoryRange(from, to) {
 
 // Crea la seccion de configuracion local, sin endpoints ni NVS; sin parametros.
 function createApplicationSettingsHtml() {
-    return '<section class="settingsSection"><div class="settingsSectionHeader settingsCompactHeader"><div><h2>Cache del historico</h2><p>Ajustes de este navegador. Descarga reciente de a un bloque; las consultas y el osciloscopio tienen prioridad.</p></div><div class="settingsActions"><button type="button" id="appCacheReload" class="btn btn-sm btn-outline-secondary" title="Recargar ajustes locales" aria-label="Recargar ajustes locales">&#8635;</button><button type="submit" form="appCacheForm" class="btn btn-sm btn-primary">Guardar</button></div></div>' +
+    return '<section class="settingsSection"><div class="settingsSectionHeader settingsCompactHeader"><div><h2>Cache del historico</h2><p>Ajustes de este navegador. Descarga reciente de a un bloque; las consultas y el osciloscopio tienen prioridad.</p></div><div class="settingsActions"><button type="button" id="appCacheReload" class="btn btn-sm btn-outline-secondary materialIconButton" title="Recargar ajustes locales" aria-label="Recargar ajustes locales">' + materialIconSvg('autorenew', 'controlIcon') + '</button><button type="submit" form="appCacheForm" class="btn btn-sm btn-primary">Guardar</button></div></div>' +
         '<form id="appCacheForm"><div class="appCacheFields"><label><input type="checkbox" id="appCache_enabled"> Sincronizacion automatica</label>' +
         [['days','Dias recientes',1,31,'dias'],['chunkKiB','Bloque',2,512,'KiB'],['pauseSec','Pausa entre bloques',1,60,'s'],['limitMiB','Limite local',8,512,'MiB'],['retainDays','Eliminar sin uso',1,365,'dias']].map(([key,label,min,max,unit]) =>
             '<label>' + label + ' <input id="appCache_' + key + '" type="number" min="' + min + '" max="' + max + '" step="' + (key==='chunkKiB'?2:1) + '" required> <span>' + unit + '</span></label>').join('') + '</div></form>' +

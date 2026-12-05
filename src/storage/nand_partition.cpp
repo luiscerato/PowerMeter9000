@@ -157,7 +157,8 @@ bool NandPartition::isEnabled() const
 
 // Construye una solicitud de lectura usando indices relativos a esta particion.
 bool NandPartition::submitReadPage(uint16_t relativeBlock, uint8_t page, uint16_t column, uint8_t* data,
-	size_t length, StoragePriority priority, QueueHandle_t completionQueue, uint32_t requestId, void* context) const
+	size_t length, StoragePriority priority, QueueHandle_t completionQueue, uint32_t requestId, void* context,
+	nandReadTicket* readTicket) const
 {
 	uint16_t physicalBlock = 0;
 	if (!translateBlock(relativeBlock, physicalBlock)) return false;
@@ -172,6 +173,7 @@ bool NandPartition::submitReadPage(uint16_t relativeBlock, uint8_t page, uint16_
 	request.requestId = requestId;
 	request.completionQueue = completionQueue;
 	request.context = context;
+	request.readTicket = readTicket;
 	return submitRequest(request);
 }
 
@@ -191,6 +193,23 @@ bool NandPartition::submitProgramPage(uint16_t relativeBlock, uint8_t page, uint
 	request.requestId = requestId;
 	request.completionQueue = completionQueue;
 	request.context = context;
+	return submitRequest(request);
+}
+
+// Traduce block y encola la escritura de data en el sector indicado de page.
+bool NandPartition::submitProgramSector(uint16_t block, uint8_t page, uint8_t sector, uint8_t* data,
+	StoragePriority priority, QueueHandle_t completionQueue, uint32_t requestId) const
+{
+	NandIoRequest request;
+	if (sector >= 4 || !data || !completionQueue || !translateBlock(block, request.physicalBlock)) return false;
+	request.operation = NandOperation::programSector;
+	request.priority = priority;
+	request.page = page;
+	request.column = sector * WinbondSpiNand::sectorDataSize;
+	request.data = data;
+	request.length = WinbondSpiNand::sectorDataSize;
+	request.requestId = requestId;
+	request.completionQueue = completionQueue;
 	return submitRequest(request);
 }
 

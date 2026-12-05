@@ -7,14 +7,16 @@
 #include <atomic>
 
 static_assert(sizeof(fastRMSData_t) == 16, "Fast RMS includes eight packed 14-bit channels");
-static_assert(GridEventFormat::rootSampleOffset + GridEventFormat::preTriggerSamples * sizeof(fastRMSData_t) + 2 <= GridEventFormat::pageSize, "Root samples overflow");
-static_assert(GridEventFormat::continuationSampleOffset + GridEventFormat::continuationSamples * sizeof(fastRMSData_t) <= GridEventFormat::pageSize, "Continuation samples overflow");
+static_assert(GridEventFormat::rootSampleOffset + GridEventFormat::preTriggerSamples * sizeof(fastRMSData_t) + 2 + sizeof(GridEventFormat::WaveRefs) <= GridEventFormat::pageSize, "Root samples overflow");
+static_assert(GridEventFormat::continuationSampleOffset + GridEventFormat::continuationSamples * sizeof(fastRMSData_t) + sizeof(GridEventFormat::WaveRefs) <= GridEventFormat::pageSize, "Continuation samples overflow");
 
 struct GridEventStoreMetrics {
 	uint32_t mountReadyMs = 0;
 	uint32_t writeReadyMs = 0;
 	uint32_t firstObserveMs = 0;
 	uint32_t recoveredEvents = 0;
+	uint32_t fastV4AtBoot = 0, fastV5AtBoot = 0;
+	uint32_t lateWaveRefs = 0;
 	uint32_t acceptedEvents = 0;
 	uint32_t discardedCandidates = 0;
 	uint32_t failedEvents = 0;
@@ -94,11 +96,12 @@ private:
 		uint16_t word = 0;
 		uint32_t duration10Ms = 0;
 		bool active = false;
+		bool waveRequested = false;
 		GridEventFormat::Subject subject = GridEventFormat::Subject::phaseR;
 		uint8_t previousState = 0;
 		uint8_t currentState = 0;
 		uint32_t startedMs = 0;
-		uint64_t startedUs = 0;
+		uint64_t startedUs = 0, endedUs = 0;
 		float previousVoltage = 0;
 		float currentVoltage = 0;
 		uint8_t sourceFlags = 0;
@@ -114,13 +117,20 @@ private:
 		bool continuationsSubmitted = false;
 		bool erasePending = false;
 		bool failed = false;
+		bool startupWavePending = false;
+		bool waveLateLookup = false;
 		uint32_t eventId = 0;
 		uint32_t startedMs = 0;
 		uint32_t endMs = 0;
 		uint32_t closeAfterMs = 0;
+		uint32_t waveLinkWaitMs = 0;
+		bool waveLinkWaiting = false;
 		uint32_t rootStartedMs = 0;
 		uint32_t firstSampleMs = 0;
 		uint64_t startedUs = 0, rootStartedUs = 0, firstSampleUs = 0;
+		uint64_t waveCrossings[16] = {};
+		uint32_t waveIds[GridEventFormat::maxWaveRefs] = {};
+		uint8_t waveCrossingCount = 0, waveIdCount = 0;
 		uint8_t pageCount = GridEventFormat::minPagesPerEvent;
 		uint8_t rootSampleCount = 0;
 		uint8_t continuationSampleCount[GridEventFormat::maxPagesPerEvent - 1] = {};
@@ -173,8 +183,11 @@ private:
 	uint32_t observedStartedMs[4] = {};
 	float observedVoltages[3] = {};
 	bool statesReady = false;
+	bool skipStartupCapture = false;
 	gridStateFilter gridFilter;
 	bool blockHasData[64] = {};
+	GridEventCatalog blockCatalog[64] = {};
+	portMUX_TYPE catalogMux = portMUX_INITIALIZER_UNLOCKED;
 	uint16_t currentBlock = 0;
 	uint8_t currentPage = 0;
 	uint32_t nextEventId = 1;
@@ -200,6 +213,10 @@ private:
 	// Conserva el contexto del primer cruce pendiente para una fase.
 	void startCandidate(uint8_t index, const phaseState& phase, float voltage, const meterValues& meter,
 		const gridSettings& settings);
+	// Solicita una Wave para candidate cuando sampleMs acredita el tiempo confirmMs.
+	void requestCandidateWave(Candidate& candidate, uint32_t sampleMs, uint32_t confirmMs);
+	// Obtiene el instante real de Wave para un estado confirmado, usando candidate y su cruce crossingUs.
+	uint64_t confirmedStateWaveTime(const Candidate& candidate, uint64_t crossingUs) const;
 
 	// Abre la captura RAM y reconstruye su tramo previo desde el anillo Fast.
 	void armCapture(const Candidate& candidate, uint32_t sampleMs);
@@ -263,11 +280,25 @@ private:
 
 	// Lee solo la cabecera raiz de page; valid y erased describen su estado.
 	bool readHeader(uint16_t block, uint8_t page, GridEventFormat::ListHeader& header, bool& valid, bool& erased);
+	// Elige referencias nuevas para el evento actual, sin esperar al escritor Wave.
+	GridEventFormat::WaveRefs collectWaveRefs();
+	// Comprueba si crossingUs requiere resolucion tardia tras guardar links en la pagina final.
+	bool waveLinkMissing(uint64_t crossingUs, const GridEventFormat::WaveRefs& links) const;
+	// Guarda el cruce us para buscar su Wave cuando se prepare una pagina FAST.
+	void rememberWaveCrossing(uint64_t us);
+	// Ubica el bloque de referencias de la pagina FAST index usando su numero de muestras.
+	size_t waveRefOffset(uint8_t index) const;
+	// Notifica al escritor Wave de los enlaces durables incluidos en index.
+	void confirmPageWaveRefs(uint8_t index);
 
 
-	// Recorre cabeceras NAND y selecciona resultados transitorios para una consulta web.
+	// Actualiza el resumen de block; id cero indica un borrado confirmado.
+	void updateBlockCatalog(uint16_t block, uint32_t id);
+	// Resume todos los bloques en catalog y devuelve el bloque del ID mas nuevo.
+	uint16_t snapshotCatalog(GridEventCatalog& catalog);
+	// Busca cabeceras NAND en los bloques candidatos al rango pedido.
 	uint8_t scanEntries(uint32_t fromId, uint32_t toId, bool last, GridEventIndexEntry* entries, uint8_t maxEntries,
-		GridEventCatalog& catalog);
+		GridEventCatalog& catalog, bool stopAtMatch = false);
 
 	// Convierte un voltaje a centesimas sin desbordar el formato persistente.
 	static uint16_t encodeVoltage(float voltage);

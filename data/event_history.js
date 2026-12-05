@@ -5,6 +5,8 @@ const eventHistoryTypes = [
     {key: "low", label: "Baja V", group: "states"}, {key: "high", label: "Alta V / N", group: "states"},
     {key: "current", label: "Alta I", group: "states"}, {key: "abnormal", label: "Red anormal", group: "states"}
 ];
+const eventHistoryColors = {normal: "#6abf91", dip: "#b67c00", swell: "#bb4f91", pulse: "#148b9d",
+    outage: "#d64b5b", low: "#e3aa2b", high: "#7d5ac7", current: "#2878c7", abnormal: "#f07836", unknown: "#68777d"};
 eventHistory.types = new Set(eventHistoryTypes.map(type => type.key));
 
 // Identifica el tipo de item reconstruido; normalidad y estados desconocidos devuelven null.
@@ -147,6 +149,7 @@ function buildEventHistory(captures, from, to) {
                 } else {
                     pending.end = Math.max(pending.start, Math.min(observation.at, previous ? previous.start : observation.at));
                     pending.uncertain = true;
+                    pending.continuityLost = true;
                     intervals.push(pending);
                 }
                 pending = null;
@@ -156,13 +159,18 @@ function buildEventHistory(captures, from, to) {
                 start: observation.at, end: Math.min(to, Date.now()), startKnown: !observation.startup, endKnown: false,
                 sequence: true, uncertain: observation.uncertain, ids: [...observation.ids]};
         }
-        if (pending) intervals.push(pending);
+        if (pending) intervals.push({...pending, lastObserved: true});
     }
     const visible = intervals.filter(item => item.end >= from && item.start <= to).map(item => ({...item,
         key: [item.lane, item.point, item.state, Math.round(item.start * 10)].join(":"),
         ids: item.ids.sort((a, b) => b - a)}));
     visible.sort((a, b) => b.start - a.start || a.lane.localeCompare(b.lane));
     return {intervals: visible, excluded, records: seen.size};
+}
+
+// Raya item solo si los registros de estado no permiten reconstruir su continuidad.
+function hatchEventHistoryInterval(item) {
+    return !!item.continuityLost;
 }
 
 // Inicializa controles y periodo por defecto de siete dias; no recibe parametros.
@@ -220,13 +228,41 @@ function setEventHistoryActive(active) {
 
 // Lee JSON o binario con plazo y cancelacion; path es la ruta, signal cancela y binary elige bytes.
 async function fetchEventHistory(path, signal, binary = false) {
-    if (typeof pauseHistoryCacheRequest === "function") pauseHistoryCacheRequest();
-    const previous = eventHistory.readQueue;
-    let release;
-    eventHistory.readQueue = new Promise(resolve => { release = resolve; });
-    await previous;
-    try { return await readEventHistoryResponse(path, signal, binary); }
-    finally { release(); }
+    for (let attempt = 0; ; ++attempt) {
+        try {
+            if (path === "/capture-cache" || path === "/grid-events")
+                return await readEventHistoryResponse(path, signal, binary);
+            if (typeof pauseHistoryCacheRequest === "function") pauseHistoryCacheRequest();
+            if (typeof queueDeviceRead === "function")
+                return await queueDeviceRead(signal, () => readEventHistoryResponse(path, signal, binary));
+            const previous = eventHistory.readQueue;
+            let release;
+            eventHistory.readQueue = new Promise(resolve => { release = resolve; });
+            await previous;
+            try { return await readEventHistoryResponse(path, signal, binary); }
+            finally { release(); }
+        } catch (error) {
+            if (signal.aborted) throw error;
+            const transient = [429, 502, 503, 504].includes(error.status) ||
+                error.name === "TypeError" || error.name === "AbortError";
+            if (!transient) throw error;
+            const delayMs = Math.min(5000, error.retryAfterMs || 250 * 2 ** Math.min(attempt, 4));
+            if (eventHistory.controller?.signal === signal)
+                $("#eventHistoryStatus").text("Esperando respuesta del medidor; reintento en " + (delayMs / 1000).toFixed(1) + " s. Detener para cancelar.");
+            await waitEventHistoryRetry(signal, delayMs);
+        }
+    }
+}
+
+// Espera el siguiente intento y permite cancelar sin dejar temporizadores; signal pertenece al analisis.
+function waitEventHistoryRetry(signal, delayMs) {
+    return new Promise((resolve, reject) => {
+        signal.throwIfAborted();
+        const finish = callback => { clearTimeout(timer); signal.removeEventListener("abort", cancel); callback(); };
+        const cancel = () => finish(() => reject(signal.reason || new DOMException("Cancelado", "AbortError")));
+        const timer = setTimeout(() => finish(resolve), delayMs + Math.floor(Math.random() * 200));
+        signal.addEventListener("abort", cancel, {once: true});
+    });
 }
 
 // Ejecuta una lectura ya serializada; path es la ruta, signal cancela y binary elige bytes.
@@ -237,10 +273,15 @@ async function readEventHistoryResponse(path, signal, binary) {
     signal.addEventListener("abort", cancel, {once: true});
     if (signal.aborted) cancel();
     try {
-        const response = await fetch(board.IP + path, {cache: "no-store", signal: controller.signal});
+        const isFastList = path === "/grid-events" || path.startsWith("/grid-events/list?");
+        const response = isFastList && typeof fetchFastList === "function"
+            ? await fetchFastList(path, controller.signal)
+            : await (typeof fetchDeviceData === "function" ? fetchDeviceData : fetch)(board.IP + path, {cache: "no-store", signal: controller.signal});
         if (!response.ok) {
-            const error = new Error("HTTP " + response.status);
+            const error = new Error(response.status === 503 && response.headers?.get("Retry-After") ?
+                "Medidor ocupado con otra descarga. Volvé a intentar." : "HTTP " + response.status);
             error.status = response.status;
+            error.retryAfterMs = Math.min(5000, Math.max(250, Number(response.headers?.get("Retry-After")) * 1000 || 0));
             try { error.reason = (await response.json()).reason; } catch (_) {}
             throw error;
         }
@@ -261,10 +302,10 @@ async function appendEventHistoryCapture(entry, signal, run) {
         if (signal.aborted) throw error;
         if (run === eventHistory.run) eventHistory.failures.push(entry.i);
     }
-    if (run === eventHistory.run && Date.now() - (eventHistory.renderAt || 0) >= 150) renderEventHistory();
+    if (run === eventHistory.run && Date.now() - (eventHistory.renderAt || 0) >= 350) renderEventHistory();
 }
 
-// Descarga las capturas de una en una, desde la mas reciente, y reconstruye tras cada respuesta; sin parametros.
+// Lee las capturas de una en una, desde la mas reciente, y actualiza la vista por tandas; sin parametros.
 async function loadEventHistory() {
     stopEventHistory();
     closeEventHistoryPreview();
@@ -340,10 +381,8 @@ function eventHistoryLaneName(lane) {
 
 // Asigna color segun estado, sin depender de la fase; item identifica el tramo.
 function eventHistoryColor(item) {
-    if (item.point) return item.point === 1 ? "#c58b16" : item.point === 2 ? "#c94d83" : "#16859b";
-    if (item.state === 1) return "#b9ddcb";
-    if (item.subject === 4 && item.state === 3 || item.subject !== 4 && item.state === 4) return "#d63d48";
-    return item.state === 2 ? "#c58b16" : "#c94d83";
+    const type = eventHistoryType(item);
+    return eventHistoryColors[type || (item.state === 1 ? "normal" : "unknown")];
 }
 
 // Agrupa marcas cercanas en una sola fila; items son puntuales, from/to el periodo y width el ancho disponible en px.
@@ -387,7 +426,6 @@ function filterEventHistoryIntervals(intervals, kind = "all", lanes = "all", typ
 // Pinta cronologia y lista con los resumenes actuales; no recibe parametros.
 function renderEventHistory() {
     if (!eventHistory.range) return;
-    eventHistory.renderAt = Date.now();
     disposeEventHistoryTooltips();
     const {from, to} = eventHistory.range;
     const result = eventHistory.result = buildEventHistory(eventHistory.captures, from, to);
@@ -396,14 +434,15 @@ function renderEventHistory() {
     const entries = filterEventHistoryIntervals(result.intervals, kind, eventHistory.lane, selectedTypes);
     if (!entries.some(item => item.key === eventHistory.selected)) eventHistory.selected = null;
     const episodes = entries.filter(item => item.point || item.state > 1);
-    const quality = eventHistory.captures.filter(item => item.partial || item.dropped).length;
+    const incomplete = eventHistory.captures.filter(item => item.partial || item.dropped);
     const startups = eventHistory.captures.filter(item => item.startup).length;
     const description = kind === "states" ? " estados" : kind === "points" ? " eventos puntuales" : " tramos / eventos";
     $("#eventHistorySummary").text(episodes.length + description + " · " + result.records + " registros leidos" + (startups ? " · " + startups + " arranques registrados" : ""));
     $("#eventHistoryNote").text(result.excluded ? result.excluded + " capturas de prueba o sin hora fiable excluidas del calendario." : "");
     const warnings = [];
     if (eventHistory.failures.length) warnings.push("No se pudieron leer: #" + eventHistory.failures.join(", #"));
-    if (quality) warnings.push(quality + " capturas con paginas o registros incompletos");
+    if (incomplete.length) warnings.push(incomplete.length + " capturas con datos parciales (páginas FAST incompletas o registros omitidos): #" +
+        incomplete.slice(0, 5).map(item => item.id).join(", #") + (incomplete.length > 5 ? "…" : ""));
     eventHistory.warningKey = JSON.stringify([eventHistory.failures, eventHistory.captures.filter(item => item.partial || item.dropped).map(item => item.id).sort((a,b) => a-b)]);
     $("#eventHistoryWarningText").text(warnings.join(" · "));
     $("#eventHistoryWarning").toggleClass("d-none", !warnings.length || eventHistory.dismissedWarning === eventHistory.warningKey);
@@ -426,7 +465,7 @@ function renderEventHistory() {
             const label = eventHistoryTooltip(item);
             const button = $("<button>").attr({type: "button", title: label, "aria-label": label, "aria-pressed": item.key === eventHistory.selected ? "true" : "false"})
                 .css({left: "min(" + (left - from) / (to - from) * 100 + "%, calc(100% - 4px))", width: "max(" + Math.max(0, right - left) / (to - from) * 100 + "%, " + (item.state > 1 ? 4 : 0) + "px)", backgroundColor: eventHistoryColor(item), zIndex: item.state > 1 ? 1 : 0})
-                .toggleClass("uncertain", !!item.uncertain)
+                .toggleClass("uncertain", hatchEventHistoryInterval(item))
                 .toggleClass("eventHistoryCurrentState", !!item.current)
                 .attr("data-history-tooltip", "true").on("click", () => openEventHistoryPreview(item.key));
             track.append(button);
@@ -475,7 +514,8 @@ function renderEventHistory() {
         const row = $("<tr>").attr("data-history-key", item.key).toggleClass("table-active", item.key === eventHistory.selected);
         const button = $("<button>").addClass("btn btn-link btn-sm p-0 text-start").attr("type", "button").text(eventHistoryName(item)).on("click", () => selectEventHistory(item.key));
         const start = $("<button>").attr({type: "button", title: eventHistoryTooltip(item), "data-history-tooltip": "true"}).addClass("btn btn-link btn-sm p-0 text-start").text(formatEventHistoryTime(item.start) + (item.startKnown ? "" : " · inicio desconocido")).on("click", () => openEventHistoryPreview(item.key, "start"));
-        const end = item.endKnown ? $("<button>").attr({type: "button", title: eventHistoryTooltip(item), "data-history-tooltip": "true"}).addClass("btn btn-link btn-sm p-0 text-start").text(formatEventHistoryTime(item.end)).on("click", () => openEventHistoryPreview(item.key, "end")) : "Sin retorno registrado";
+        const end = item.endKnown ? $("<button>").attr({type: "button", title: eventHistoryTooltip(item), "data-history-tooltip": "true"}).addClass("btn btn-link btn-sm p-0 text-start").text(formatEventHistoryTime(item.end)).on("click", () => openEventHistoryPreview(item.key, "end")) :
+            item.lastObserved && item.state === 1 ? "Último estado registrado" : "Sin retorno registrado";
         row.append($("<td>").append(start), $("<td>").text(eventHistoryLaneName(item.lane)), $("<td>").append(button),
             $("<td>").append(end),
             $("<td>").text(item.startKnown && item.endKnown || item.sequence && !item.uncertain ?
@@ -485,6 +525,7 @@ function renderEventHistory() {
     if (!episodes.length) table.append($("<tr>").append($("<td>").attr("colspan", 5).addClass("text-muted").text(kind === "none" ? "Seleccione los tipos de registro que desea ver." : eventHistory.controller ? "Analizando registros..." : "No hay eventos para los filtros seleccionados.")));
     renderEventHistoryDetail();
     renderEventStatistics();
+    eventHistory.renderAt = Date.now();
     initEventHistoryTooltips();
 }
 
@@ -510,4 +551,4 @@ function renderEventHistoryDetail() {
     target.append(links);
 }
 
-if (typeof module !== "undefined") module.exports = {buildEventHistory, layoutEventHistoryPoints, filterEventHistoryIntervals};
+if (typeof module !== "undefined") module.exports = {buildEventHistory, layoutEventHistoryPoints, filterEventHistoryIntervals, hatchEventHistoryInterval, eventHistoryColor};

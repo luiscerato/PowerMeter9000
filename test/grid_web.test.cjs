@@ -70,6 +70,7 @@ async function run() {
         await page.addStyleTag({path: path.join(root, 'data/style.css')});
         await page.addScriptTag({path: path.join(root, 'data/lib/jquery-3.6.4.min.js')});
         await page.addScriptTag({path: path.join(root, 'data/lib/bootstrap.bundle.min.js')});
+        await page.addScriptTag({path: path.join(root, 'data/material_icons.js')});
         await page.addScriptTag({path: path.join(root, 'data/app_appearance.js')});
         await page.addScriptTag({path: path.join(root, 'data/history_cache.js')});
         await page.addScriptTag({path: path.join(root, 'data/index.js')});

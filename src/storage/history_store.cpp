@@ -494,10 +494,28 @@ bool HistoryStore::readHeader(uint16_t relativeBlock, uint8_t pageIndex, History
 bool HistoryStore::readPlanHeader(uint16_t relativeBlock, uint8_t pageIndex, HistoryFormat::PageHeader& header, bool& valid, bool& erased)
 {
 	NandIoResult result;
-	while (xQueueReceive(planQueue, &result, 0) == pdPASS) {}
+	// Una espera vencida no cancela el acceso NAND ni devuelve el buffer.
+	if (millis() - planStartedMs >= 12000U ||
+		(planHeaderPending && xQueueReceive(planQueue, &result, 0) != pdPASS)) {
+		planIoFailed = true;
+		return false;
+	}
+	planHeaderPending = false;
+	const uint32_t readId = planReadTicket.arm();
 	if (!partition.submitReadPage(relativeBlock, pageIndex, 0, planHeaderBuffer, sizeof(planHeaderBuffer),
-		StoragePriority::low, planQueue)) return false;
-	if (xQueueReceive(planQueue, &result, pdMS_TO_TICKS(500)) != pdPASS || !result.success) return false;
+		StoragePriority::low, planQueue, readId, nullptr, &planReadTicket)) {
+		planIoFailed = true;
+		return false;
+	}
+	planHeaderPending = true;
+	if (xQueueReceive(planQueue, &result, pdMS_TO_TICKS(500)) != pdPASS) {
+		// Si sigue en cola deja de tener acceso al buffer. Si arranco, lo conserva hasta confirmar.
+		if (planReadTicket.claim(readId)) planHeaderPending = false;
+		planIoFailed = true;
+		return false;
+	}
+	planHeaderPending = false;
+	if (!result.success) { planIoFailed = true; return false; }
 	memcpy(&header, planHeaderBuffer, sizeof(header));
 	erased = true;
 	for (uint8_t byte : planHeaderBuffer) if (byte != 0xFF) { erased = false; break; }
@@ -536,34 +554,47 @@ bool HistoryStore::findPageAtOrBefore(uint32_t timestamp, uint16_t& relativeBloc
 {
 	HistoryFormat::PageHeader header;
 	bool valid = false, erased = false;
-	++headerReads;
-	if (!readPlanHeader(relativeBlock, pageIndex, header, valid, erased) || !valid || readUint24(header.sequence) != pageSequence)
-		return false;
+	// Un cursor paginado puede apuntar justo a un hueco. Busca la frontera anterior sin saltar generaciones.
+	for (uint8_t skipped = 0; ; ++skipped) {
+		++headerReads;
+		if (!readPlanHeader(relativeBlock, pageIndex, header, valid, erased)) return false;
+		if (valid) {
+			if (readUint24(header.sequence) != pageSequence) return false;
+			break;
+		}
+		if (skipped >= 63 || !previousPage(relativeBlock, pageIndex)) return false;
+		pageSequence = (pageSequence - 1U) & 0xFFFFFFU;
+	}
 	if (header.timestamp <= timestamp) return true;
 	NandPartitionInfo info;
 	partition.getInfo(info);
 	const uint32_t maximumDistance = uint32_t(info.usableBlockCount) * WinbondSpiNand::pagesPerBlock;
 	const uint16_t steps[] = { 4096, 1024, 256, 64, 16, 1 };
 	uint32_t distance = 0;
+	uint8_t holes = 0;
 	for (uint16_t step : steps) {
 		while (distance + step < maximumDistance) {
 			uint16_t candidateBlock = relativeBlock;
 			uint8_t candidatePage = pageIndex;
 			if (!previousPages(candidateBlock, candidatePage, step)) return false;
 			const uint32_t candidateSequence = (pageSequence - step) & 0xFFFFFFU;
-		++headerReads;
-		if (!readPlanHeader(candidateBlock, candidatePage, header, valid, erased)) return false;
-		if (!valid) {
-			if (step != 1) break;
-			// Una pagina borrada marca el limite real del historial; una corrupta se salta como hueco.
-			if (erased) return false;
-			relativeBlock = candidateBlock;
+			++headerReads;
+			if (!readPlanHeader(candidateBlock, candidatePage, header, valid, erased)) return false;
+			if (!valid) {
+				if (step != 1) break;
+				if (++holes > 64) return false;
+				relativeBlock = candidateBlock;
 				pageIndex = candidatePage;
 				pageSequence = candidateSequence;
 				distance += step;
 				continue;
 			}
-			if (readUint24(header.sequence) != candidateSequence) return false;
+			if (readUint24(header.sequence) != candidateSequence) {
+				// Un salto especulativo puede cruzar la vuelta del anillo. Reintenta con un paso menor.
+				if (step != 1) break;
+				return false;
+			}
+			holes = 0;
 			if (header.timestamp <= timestamp) {
 				if (step == 1) {
 					relativeBlock = candidateBlock;
@@ -599,6 +630,8 @@ HistoryReadPlanStatus HistoryStore::buildReadPlan(uint32_t fromTimestamp, uint32
 	if (!activeSnapshot || snapshotSize < HistoryFormat::pageSize || fromTimestamp > toTimestamp || !planMutex ||
 		!maxPages || maxPages > 4096) return HistoryReadPlanStatus::ioError;
 	if (xSemaphoreTake(planMutex, pdMS_TO_TICKS(1000)) != pdPASS) return HistoryReadPlanStatus::ioError;
+	planStartedMs = millis();
+	planIoFailed = false;
 	plan = HistoryReadPlan{};
 	plan.fromTimestamp = fromTimestamp;
 	plan.toTimestamp = toTimestamp;
@@ -644,7 +677,8 @@ HistoryReadPlanStatus HistoryStore::buildReadPlan(uint32_t fromTimestamp, uint32
 	plan.searchElapsedUs = micros() - searchStartedUs;
 	if (!foundTarget) {
 		xSemaphoreGive(planMutex);
-		return HistoryReadPlanStatus::noData;
+		if (planIoFailed) return HistoryReadPlanStatus::ioError;
+		return plan.includesActivePage ? HistoryReadPlanStatus::ready : HistoryReadPlanStatus::noData;
 	}
 	bool found = false;
 	const uint32_t maxDownloadPages = maxPages;

@@ -122,6 +122,8 @@ private:
 	uint32_t viewerRequestId = 0;
 	uint16_t formatFirstBlock = NandPartition::invalidBlock;
 	bool viewerReadPending = false;
+	bool viewerBusy = false;
+	uint32_t viewerStartedMs = 0;
 	uint64_t firstUnixMs = 0;
 	uint64_t pageOpenedMs = 0;
 	std::atomic<bool> ready{false};

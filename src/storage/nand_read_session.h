@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <atomic>
 #include "nand_partition.h"
 
 // Produce una descarga secuencial NAND sin bloquear el callback HTTP.
@@ -32,19 +33,17 @@ private:
 	size_t currentOffset = 0;
 	size_t total = 0;
 	volatile size_t produced = 0;
-	volatile bool active = false;
-	volatile bool producerFailed = false;
-	volatile uint32_t lastConsumerMs = 0;
-	uint32_t sessionId = 0;
+	std::atomic<bool> active{false}, producerFailed{false}, consumerCopying{false}, taskRunning{false};
+	std::atomic<uint32_t> lastConsumerMs{0}, sessionId{0};
 	uint16_t firstBlock = 0;
 	uint8_t firstPage = 0;
 	QueueHandle_t freeQueue = nullptr;
 	QueueHandle_t readyQueue = nullptr;
 	QueueHandle_t completionQueue = nullptr;
+	nandReadTicket readTicket;
 	StaticQueue_t freeQueueStorage, readyQueueStorage, completionQueueStorage;
 	uint8_t freeQueueData[bufferCount], readyQueueData[bufferCount];
 	uint8_t completionQueueData[sizeof(NandIoResult)];
-	TaskHandle_t taskHandle = nullptr;
 	void (*onReadFinished)() = nullptr;
 
 	// Ejecuta la precarga secuencial en una tarea FreeRTOS; parameter identifica la sesion.

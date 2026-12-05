@@ -67,6 +67,15 @@ async function run() {
         assert.equal(result.separate, true); assert.equal(result.waveChanged, true); assert.equal(result.fastSame, true);
         assert.equal(result.incomplete, null); assert.equal(result.aborted, true); assert.equal(result.abortCalls, 0);
         assert.equal(result.calls, 5); assert.equal(result.evicted, null); assert.equal(result.newest, true);
+        const recent = await page.evaluate(async () => {
+            await writeCaptureBuffer('touched', new Uint8Array(3).buffer);
+            await writeCaptureBuffer('untouched', new Uint8Array(3).buffer);
+            await new Promise(resolve => setTimeout(resolve, 20));
+            await readCaptureBuffer('touched');
+            await writeCaptureBuffer('new', new Uint8Array(3).buffer);
+            return {touched: !!await readCaptureBuffer('touched'), untouched: !!await readCaptureBuffer('untouched')};
+        });
+        assert.deepEqual(recent, {touched: true, untouched: false}, 'el LRU toma en cuenta las lecturas sin esperar su escritura');
         const fallback = await page.context().newPage(); await fallback.goto('http://cache.test/');
         await fallback.evaluate(() => Object.defineProperty(window, 'indexedDB', {value: undefined}));
         await fallback.addScriptTag({content: source}); await fallback.addScriptTag({content: setup});

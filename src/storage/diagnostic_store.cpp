@@ -291,7 +291,9 @@ bool DiagnosticStore::readPrevious(DiagnosticStoredChunk* output, uint8_t capaci
 	nextAnchorBlock = NandPartition::invalidBlock;
 	nextAnchorPage = 0;
 	if (!isReady() || !output || !capacity || capacity > 16 || !viewerMutex ||
-		xSemaphoreTake(viewerMutex, pdMS_TO_TICKS(5000)) != pdTRUE) return false;
+		xSemaphoreTake(viewerMutex, 0) != pdTRUE) return false;
+	viewerBusy = false;
+	viewerStartedMs = millis();
 
 	uint16_t block = cursorBlock;
 	uint8_t page = cursorPage;
@@ -315,8 +317,9 @@ bool DiagnosticStore::readPrevious(DiagnosticStoredChunk* output, uint8_t capaci
 		limit = UINT16_MAX;
 		if (!page && !findPreviousBlock(block, block)) {
 			done = true;
+			const bool complete = !viewerBusy;
 			xSemaphoreGive(viewerMutex);
-			return true;
+			return complete;
 		}
 		if (!page) page = WinbondSpiNand::pagesPerBlock - 1;
 		anchorBlock = block;
@@ -331,6 +334,7 @@ bool DiagnosticStore::readPrevious(DiagnosticStoredChunk* output, uint8_t capaci
 	uint32_t scanned = 0;
 	while (scanned++ < maxPages) {
 		bool validPage = readViewerPage(block, page, pageSize);
+		if (viewerBusy) break;
 		uint16_t usedBytes = 0, recordCount = 0;
 		uint16_t offsets[maxRecordsPerPage] = {};
 		if (validPage) {
@@ -414,24 +418,38 @@ bool DiagnosticStore::readPrevious(DiagnosticStoredChunk* output, uint8_t capaci
 		output[right] = temp;
 	}
 	if (scanned > maxPages) done = true;
+	const bool complete = !viewerBusy;
 	xSemaphoreGive(viewerMutex);
-	return true;
+	return complete;
 }
 
 // Lee una pagina NAND en el buffer independiente del visor.
 bool DiagnosticStore::readViewerPage(uint16_t block, uint8_t page, size_t length)
 {
 	NandIoResult result;
+	if (uint32_t(millis() - viewerStartedMs) >= 100U) {
+		viewerBusy = true;
+		return false;
+	}
 	if (viewerReadPending) {
-		if (xQueueReceive(viewerQueue, &result, pdMS_TO_TICKS(10000)) != pdPASS) return false;
+		if (xQueueReceive(viewerQueue, &result, 0) != pdPASS) {
+			viewerBusy = true;
+			return false;
+		}
 		viewerReadPending = false;
 	}
 	while (xQueueReceive(viewerQueue, &result, 0) == pdPASS) {}
 	if (++viewerRequestId == 0) ++viewerRequestId;
 	if (!partition.submitReadPage(block, page, 0, viewerBuffer, length, StoragePriority::low,
-		viewerQueue, viewerRequestId)) return false;
+		viewerQueue, viewerRequestId)) {
+		viewerBusy = true;
+		return false;
+	}
 	viewerReadPending = true;
-	if (xQueueReceive(viewerQueue, &result, pdMS_TO_TICKS(3000)) != pdPASS) return false;
+	if (xQueueReceive(viewerQueue, &result, pdMS_TO_TICKS(20)) != pdPASS) {
+		viewerBusy = true;
+		return false;
+	}
 	viewerReadPending = false;
 	return result.requestId == viewerRequestId && result.success;
 }
@@ -444,7 +462,10 @@ bool DiagnosticStore::findPreviousBlock(uint16_t fromBlock, uint16_t& block)
 	uint16_t candidate = fromBlock;
 	for (uint16_t checked = 0; checked < info.blockCount; ++checked) {
 		candidate = partition.previousUsableBlock(candidate);
-		if (candidate == NandPartition::invalidBlock || !readViewerPage(candidate, 0, sizeof(scanBuffer))) continue;
+		if (candidate == NandPartition::invalidBlock || !readViewerPage(candidate, 0, sizeof(scanBuffer))) {
+			if (viewerBusy) return false;
+			continue;
+		}
 		const uint8_t moduleCount = viewerBuffer[5];
 		const uint16_t headerBytes = read16(viewerBuffer + 6);
 		if (read32(viewerBuffer) != blockMagic || viewerBuffer[4] != formatVersion ||

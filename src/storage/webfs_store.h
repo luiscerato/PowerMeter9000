@@ -40,7 +40,8 @@ enum class WebFsUploadResult : uint8_t {
 	invalidImage,
 	capacityExceeded,
 	nandError,
-	verificationFailed
+	verificationFailed,
+	cancelled
 };
 
 struct WebFsUploadInfo {
@@ -68,12 +69,12 @@ public:
 	// Copia el estado de ambos bancos y de la imagen activa; info recibe la instantanea.
 	void getInfo(WebFsInfo& info) const;
 
-	// Busca un path completo en la imagen activa; path identifica el archivo y file recibe su descriptor.
-	bool findFile(const char* path, WebFsFile& file);
+	// Busca path en el banco activo; file recibe el descriptor y busy distingue una consulta incompleta.
+	bool findFile(const char* path, WebFsFile& file, bool& busy);
 
 	// Lee una pagina logica de la imagen seleccionada; bank, pageIndex, data y completionQueue definen la operacion.
 	bool readImagePage(WebFsBank bank, uint32_t pageIndex, uint8_t* data, QueueHandle_t completionQueue,
-		uint32_t requestId = 0) const;
+		uint32_t requestId, nandReadTicket* readTicket) const;
 
 	// Devuelve el banco activo para fijar una descarga; sin parametros.
 	WebFsBank activeBank() const;
@@ -90,17 +91,17 @@ public:
 	// Remonta o invalida bank segun success y luego libera su reserva.
 	void finishPartitionFormat(WebFsBank bank, bool success);
 
-	// Inicia una carga binaria completa hacia el banco inactivo; totalBytes define el cuerpo HTTP esperado.
-	bool beginUpload(uint32_t totalBytes);
+	// Reserva el banco inactivo; totalBytes mide la imagen y page es el buffer prestado hasta finalizar.
+	bool beginUpload(uint32_t totalBytes, uint8_t* page);
 
-	// Agrega un fragmento recibido por HTTP; data y length definen los bytes consecutivos de la imagen.
-	bool appendUpload(const uint8_t* data, size_t length);
+	// Programa la pagina completa que el cliente dejo en el buffer prestado; sin parametros.
+	bool appendUploadPage();
 
 	// Verifica y confirma la imagen escrita al terminar el cuerpo HTTP; sin parametros.
 	WebFsUploadResult finishUpload();
 
-	// Copia el avance y resultado de la ultima carga; info recibe la instantanea.
-	void getUploadInfo(WebFsUploadInfo& info) const;
+	// Cancela la sesion desde su tarea propietaria; no cambia el banco activo.
+	void cancelUpload();
 
 	// Invalida el banco activo para volver al otro banco valido; sin parametros.
 	bool rollback();
@@ -120,17 +121,21 @@ private:
 	SemaphoreHandle_t lookupMutex = nullptr;
 	StaticSemaphore_t lookupMutexStorage;
 	uint8_t* uploadPage = nullptr;
-	uint8_t* verifyPage = nullptr;
 	StaticQueue_t readResultQueueStorage;
 	uint8_t readResultQueueData[sizeof(NandIoResult)] = {};
 	QueueHandle_t readResultQueue = nullptr;
+	StaticQueue_t uploadQueueStorage;
+	uint8_t uploadQueueData[sizeof(NandIoResult)] = {};
+	QueueHandle_t uploadQueue = nullptr;
+	uint8_t lookupBuffer[sizeof(WebFsFormat::FileEntry)];
+	bool lookupPending = false;
 	uint32_t nextRequestId = 0;
 	WebFsUploadInfo upload;
-	WebFsFormat::ImageHeader uploadHeader{};
+	BankState uploadBank;
+	uint32_t uploadSequence = 0;
 	uint32_t uploadCrc = 0xFFFFFFFFU;
-	uint16_t uploadPageBytes = 0;
 	bool uploadPrepared = false;
-	bool uploadLockHeld = false;
+	bool uploadReserved = false; // Protegido por lookupMutex.
 	uint8_t formattingBanks = 0;
 	portMUX_TYPE formatMutex = portMUX_INITIALIZER_UNLOCKED;
 
@@ -144,7 +149,10 @@ private:
 	bool mountBank(BankState& bank);
 
 	// Lee bytes consecutivos de una imagen durante una consulta protegida; bank, offset, data y length definen el rango.
-	bool readImageBytes(BankState& bank, uint32_t offset, uint8_t* data, size_t length);
+	bool readImageBytes(BankState& bank, uint32_t offset, uint8_t* data, size_t length, bool uploading = false);
+
+	// Busca una entrada sin pasar a NAND un puntero de la pila; bank, offset y entry describen la lectura.
+	bool readLookupEntry(BankState& bank, uint32_t offset, WebFsFormat::FileEntry& entry);
 
 	// Convierte una pagina logica de imagen a bloque y pagina relativos; bank, pageIndex, block y page reciben el resultado.
 	bool translateImagePage(const BankState& bank, uint32_t pageIndex, uint16_t& block, uint8_t& page) const;
@@ -156,10 +164,16 @@ private:
 	bool validateHeader(const WebFsFormat::ImageHeader& header, uint32_t capacity) const;
 
 	// Verifica el CRC de la tabla de archivos; bank contiene la cabecera y la ubicacion de la imagen.
-	bool validateTable(BankState& bank);
+	bool validateTable(BankState& bank, bool uploading = false);
 
 	// Espera una lectura NAND completada; requestId identifica la solicitud y result recibe la respuesta.
-	bool waitReadResult(uint32_t requestId, NandIoResult& result) const;
+	bool waitReadResult(uint32_t requestId, NandIoResult& result, TickType_t ticks = portMAX_DELAY) const;
+
+	// Espera que NAND devuelva el buffer de la tarea de carga; sin parametros.
+	bool waitUploadResult();
+
+	// Libera memoria y reserva de la carga; result indica el desenlace.
+	WebFsUploadResult endUpload(WebFsUploadResult result);
 
 	// Prepara el banco de carga despues de recibir una cabecera completa; sin parametros.
 	bool prepareUpload();

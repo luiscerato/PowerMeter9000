@@ -18,7 +18,8 @@ constexpr uint32_t wifi = 1003;
 constexpr uint32_t mqtt = 1004;
 constexpr uint32_t tcp = 1005;
 constexpr uint32_t health = 1006;
-constexpr uint8_t count = 7;
+constexpr uint32_t heap = 1007;
+constexpr uint8_t count = 8;
 }
 
 namespace DiagnosticFlags {
@@ -62,7 +63,7 @@ struct DiagnosticLoggerConfig {
 	DiagnosticLevel globalLevel = DiagnosticLevel::info;
 	bool serialEnabled = true;
 	bool nandEnabled = true;
-	uint8_t moduleLevels[DiagnosticModule::count] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+	uint8_t moduleLevels[DiagnosticModule::count] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 };
 
 class DiagnosticStore;
@@ -163,7 +164,7 @@ private:
 	DiagnosticStore* store = nullptr;
 	uint8_t globalLevel = uint8_t(DiagnosticLevel::info);
 	uint8_t moduleLevels[moduleCount] = { inheritLevel, inheritLevel, inheritLevel, inheritLevel,
-		inheritLevel, inheritLevel, inheritLevel };
+		inheritLevel, inheritLevel, inheritLevel, inheritLevel };
 	bool serialOutput = true;
 	bool nandOutput = true;
 	mutable portMUX_TYPE stateMutex = portMUX_INITIALIZER_UNLOCKED;

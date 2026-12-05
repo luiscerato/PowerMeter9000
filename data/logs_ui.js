@@ -220,9 +220,15 @@ async function requestNandPage() {
     try {
         const params = {count: Math.min(16, logsViewer.maxRows - logsViewer.items.length)};
         if (logsViewer.nandCursor) Object.assign(params, logsViewer.nandCursor);
-        const response = await fetchLogJson(board.IP + "/debug/nand?" + new URLSearchParams(params), {cache: "no-store"});
-        if (!response.ok) throw new Error("HTTP " + response.status);
-        const data = await response.json();
+        const read = async () => {
+            const url = board.IP + "/debug/nand?" + new URLSearchParams(params);
+            const response = typeof fetchDeviceData === "function" ?
+                await fetchDeviceData(url, {cache:"no-store", signal:AbortSignal.timeout(12000)}) :
+                await fetchLogJson(url, {cache:"no-store"});
+            if (!response.ok) throw new Error("HTTP " + response.status);
+            return response.json();
+        };
+        const data = await (typeof queueDeviceRead === "function" ? queueDeviceRead(null, read) : read());
         addLogItems(Array.isArray(data.logs) ? data.logs : [], true);
         logsViewer.nandCursor = data.next || null;
         logsViewer.nandDone = !!data.done || !data.next;

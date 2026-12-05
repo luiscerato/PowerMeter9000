@@ -1,9 +1,8 @@
 #include "battery.h"
-#include "RemoteDebug.h"
+#include "debug_log.h"
 #include "pins.h"
 
 
-extern RemoteDebug Debug;
 BQ25896  battery(Wire);
 
 

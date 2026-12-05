@@ -25,7 +25,7 @@ function makePage(sequence) {
 async function run() {
     const browser=await chromium.launch({headless:true,channel:'chrome'});
     const context=await browser.newContext({viewport:{width:390,height:850}}), page=await context.newPage();
-    let downloads=0, inflight=0, maximum=0, corrupt=false, currentIdentity=identity, pageCount=72, lastPages=0;
+    let downloads=0, inflight=0, maximum=0, corrupt=false, missing=-1, currentIdentity=identity, pageCount=72, lastPages=0;
     const errors=[]; page.on('pageerror',error=>errors.push(error.message));
     await context.route('http://history.test/**',async route=>{
         const url=new URL(route.request().url());
@@ -40,7 +40,7 @@ async function run() {
             const pages=Array.from({length:last+1},(_,i)=>i).filter(i=>base+i*60<=to&&base+i*60+10>=from).slice(-limit);
             --inflight;
             if(!pages.length)return route.fulfill({status:404,json:{reason:'history_empty_in_range'}});
-            const body=Buffer.concat(pages.map(makePage)); if(corrupt)body[20]^=1;
+            const body=Buffer.concat(pages.map(i=>i===missing ? Buffer.alloc(2048,255) : makePage(i))); if(corrupt)body[20]^=1;
             return route.fulfill({contentType:'application/octet-stream',body,headers:{'X-History-Identity':currentIdentity,
                 'X-History-First-Sequence':String(pages[0]),'X-History-Pages':String(pages.length)}});
         }
@@ -51,6 +51,7 @@ async function run() {
         await page.goto('http://history.test/');
         await page.addStyleTag({path:'data/lib/bootstrap.min.css'}); await page.addStyleTag({path:'data/style.css'});
         await page.addScriptTag({path:'data/lib/jquery-3.6.4.min.js'});
+        await page.addScriptTag({path:'data/material_icons.js'});
         await page.addScriptTag({path:'data/history_ui.js'}); await page.addScriptTag({path:'data/history_cache.js'});
         await page.evaluate(()=>{
             window.board={IP:'http://history.test'};
@@ -88,6 +89,18 @@ async function run() {
         const before=downloads;
         const records=await page.evaluate(async({from,to})=>decodeHistoryPages(await loadCachedHistoryRange(from,to)).length,{from:base,to:base+70*60+9});
         assert.equal(records,144); assert.equal(downloads,before,'Visor reutiliza el fondo');
+        missing=16;
+        const partial=await page.evaluate(async({from,to})=>{
+            const s=await historyCacheScope(null,true);
+            ++historyCache.foreground;
+            try {
+                const result=await getHistoryCacheChunk(s,from,to,20,null,true);
+                return {gaps:result.gaps,count:inspectHistoryCacheChunk(result.buffer).length,cached:(await historyCacheMetadata()).length};
+            } finally {--historyCache.foreground;}
+        },{from:base,to:base+20*60+10});
+        assert.deepEqual(partial,{gaps:1,count:20,cached:2},'Un hueco no oculta las paginas vecinas ni reemplaza la cache');
+        missing=-1;
+        --downloads; // Las aserciones de fondo conservan el contador anterior.
         await prepare();
         await page.evaluate(async()=>{await syncHistoryCache();clearTimeout(historyCache.timer);});
         assert.equal(downloads,before,'IndexedDB sobrevive al refresco');

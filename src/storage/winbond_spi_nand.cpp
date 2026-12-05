@@ -293,7 +293,24 @@ bool W25N02Kv::eraseBlock(uint16_t block, uint8_t& status)
 bool W25N02Kv::programPage(uint32_t page, const uint8_t* data, size_t dataSize, uint8_t& status,
 	W25N02KvTiming* timing)
 {
-	if (!data || !dataSize || dataSize > pageDataSize ||
+	return programData(page, 0, data, dataSize, status, timing);
+}
+
+bool W25N02Kv::programSector(uint32_t page, uint8_t sector, const uint8_t* data, uint8_t& status,
+	W25N02KvTiming* timing)
+{
+	if (detectedModel != WinbondSpiNandModel::w25n02kv || sector >= pageDataSize / sectorDataSize ||
+		!data || page >= uint32_t(detectedGeometry.blockCount) * pagesPerBlock) return false;
+	uint8_t readyStatus = 0;
+	if (!waitReady(100, readyStatus, timing) ||
+		!(readStatus(configurationRegister, timing) & eccEnableMask)) return false;
+	return programData(page, uint16_t(sector) * sectorDataSize, data, sectorDataSize, status, timing);
+}
+
+bool W25N02Kv::programData(uint32_t page, uint16_t column, const uint8_t* data, size_t dataSize,
+	uint8_t& status, W25N02KvTiming* timing)
+{
+	if (!data || !dataSize || column >= pageDataSize || dataSize > pageDataSize - column ||
 		page >= uint32_t(detectedGeometry.blockCount) * pagesPerBlock) return false;
 	uint8_t readyStatus = 0;
 	if (!waitReady(100, readyStatus, timing)) return false;
@@ -301,9 +318,10 @@ bool W25N02Kv::programPage(uint32_t page, const uint8_t* data, size_t dataSize, 
 	if (!beginSpiTransaction(settings, timing)) return false;
 	uint32_t activeStarted = micros();
 	digitalWrite(chipSelectPin, LOW);
+	// 02h deja el resto del buffer en FF; 84h conservaria datos de la operacion anterior.
 	spi.transfer(commandProgramLoad);
-	spi.transfer(0x00);
-	spi.transfer(0x00);
+	spi.transfer(uint8_t(column >> 8));
+	spi.transfer(uint8_t(column));
 	spi.writeBytes(data, dataSize);
 	digitalWrite(chipSelectPin, HIGH);
 	endSpiTransaction(activeStarted, timing);
@@ -363,7 +381,7 @@ void W25N02Kv::readJedecId(W25N02KvInfo& info)
 bool W25N02Kv::beginSpiTransaction(const SPISettings& transactionSettings, W25N02KvTiming* timing)
 {
 	const uint32_t waitingStarted = micros();
-	if (spiBusLock && !spiBusLock->lock()) return false;
+	if (spiBusLock && !spiBusLock->lock(pdMS_TO_TICKS(100))) return false;
 	spi.beginTransaction(transactionSettings);
 	if (timing) timing->busWaitUs += micros() - waitingStarted;
 	return true;

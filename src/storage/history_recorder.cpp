@@ -1,4 +1,5 @@
 #include "history_recorder.h"
+#include "recording_pause.h"
 #include "wave_event_store.h"
 #include "storage_manager.h"
 #include "battery.h"
@@ -32,6 +33,11 @@ void HistoryRecorder::begin() { loadConfig(); }
 void HistoryRecorder::update(const meterValues& meter)
 {
 	pollConfig();
+	if (isRecordingPaused()) {
+		store.flush();
+		sampleScheduleReady = false;
+		return;
+	}
 	const uint32_t now = millis();
 	if (!config.enabled) return;
 	const bool clockValid = managerClockSynchronized();

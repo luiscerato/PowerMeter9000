@@ -3,6 +3,7 @@ function eventHistoryCalendarRange(preset, now = new Date()) {
     const from = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     let unit = "day";
     if (preset === "yesterday") from.setDate(from.getDate() - 1);
+    if (preset === "dayBeforeYesterday") from.setDate(from.getDate() - 2);
     if (preset === "thisWeek" || preset === "lastWeek") {
         unit = "week"; from.setDate(from.getDate() - (from.getDay() + 6) % 7 - (preset === "lastWeek" ? 7 : 0));
     }
@@ -10,6 +11,7 @@ function eventHistoryCalendarRange(preset, now = new Date()) {
         unit = "month"; from.setDate(1); if (preset === "lastMonth") from.setMonth(from.getMonth() - 1);
     }
     if (preset === "thisYear") { unit = "year"; from.setMonth(0, 1); }
+    if (preset === "lastYear") { unit = "year"; from.setFullYear(from.getFullYear() - 1, 0, 1); }
     const next = new Date(from);
     if (unit === "month") next.setMonth(next.getMonth() + 1);
     else if (unit === "year") next.setFullYear(next.getFullYear() + 1);
@@ -40,8 +42,13 @@ function setEventHistoryPeriod(range) {
 
 // Actualiza las etiquetas cortas sin alterar fecha, hora ni segundos de los controles; sin parametros.
 function syncEventHistoryDates() {
+    syncPeriodDateLabels("eventHistory");
+}
+
+// Refleja el valor de los campos Desde/Hasta de la vista que identifica prefix.
+function syncPeriodDateLabels(prefix) {
     if (typeof document === "undefined") return;
-    for (const id of ["eventHistoryFrom", "eventHistoryTo"]) {
+    for (const id of [prefix + "From", prefix + "To"]) {
         const input = document.getElementById(id), label = document.getElementById(id + "Label");
         if (!input || !label) continue;
         const date = new Date(input.value), valid = Number.isFinite(date.getTime());

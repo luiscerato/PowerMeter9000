@@ -1,13 +1,16 @@
 const eventHistoryPreview = {controller: null, token: 0, event: null, item: null, edge: "start", charts: [], waves: [],
     events: [], fastSegments: [], waveSegments: [], markers: [], range: null, loading: false, pan: false, syncing: false,
-    sections: [], viewMode: "auto", sectionAt: 0, signals: new Set()};
+    sections: [], viewMode: "auto", sectionAt: 0, signals: new Set(), chartLimits: {}, chartSignals: {}};
 
 // Describe un tramo para hover y foco; item contiene entrada, limites y capturas fuente.
 function eventHistoryTooltip(item) {
+    const normalTail = item.lastObserved && item.state === 1 && !item.point;
     return eventHistoryLaneName(item.lane) + " · " + eventHistoryName(item) + (item.startKnown ? "\nInicio: " : "\nObservado desde (inicio desconocido): ") + formatEventHistoryTime(item.start) +
-        "\nFinal: " + (item.endKnown ? formatEventHistoryTime(item.end) : item.uncertain ? "Sin cierre verificable" : "Ultimo estado hasta " + formatEventHistoryTime(item.end)) +
+        "\nFinal: " + (item.endKnown ? formatEventHistoryTime(item.end) : normalTail ? "Último estado registrado" :
+            item.uncertain ? "Sin cierre verificable" : "Ultimo estado hasta " + formatEventHistoryTime(item.end)) +
         "\nDuracion: " + (item.startKnown && item.endKnown || item.sequence && !item.uncertain ?
-            formatGridDuration(item.end - item.start) + (item.endKnown ? "" : " hasta limite consultado") : "Tramo parcial") +
+            formatGridDuration(item.end - item.start) + (item.endKnown ? "" : " hasta limite consultado") :
+            normalTail ? "No verificable con los FAST disponibles" : "Tramo parcial") +
         "\nCapturas: " + item.ids.map(id => "#" + id).join(", ") + "\nClic para ver informacion y graficas";
 }
 
@@ -27,17 +30,48 @@ function initEventHistoryTooltips() {
 // Selecciona la captura mas cercana al borde pedido; item es el tramo, captures sus resumenes y edge inicio/final.
 function eventHistoryPreviewSource(item, captures, edge) {
     const at = edge === "end" ? item.end : item.start;
-    let best = item.ids[0], distance = Infinity;
-    for (const capture of captures.filter(capture => item.ids.includes(capture.id))) {
+    const ids = eventHistoryPreviewCaptureIds(item, captures);
+    let best = ids[0], distance = Infinity;
+    for (const capture of captures.filter(capture => ids.includes(capture.id))) {
         for (const record of capture.records) {
-            if (record.states.subject !== item.subject) continue;
-            const current = !!(record.states.isCurrent || record.states.isPoint && record.states.pointType === 3);
-            if (current !== !!item.current) continue;
+            if (!eventHistoryPreviewMatchesItem(record.states, item)) continue;
             const delta = Math.abs(capture.timestamp + record.offsetMs - at);
             if (delta < distance) { distance = delta; best = capture.id; }
         }
     }
     return best;
+}
+
+// Comprueba si un estado corresponde a la fase, magnitud y tipo puntual del tramo; states son los datos decodificados.
+function eventHistoryPreviewMatchesItem(states, item) {
+    if (states.subject !== item.subject) return false;
+    if (item.point) return !!states.isPoint && states.pointType === item.point;
+    return !states.isPoint && !!states.isCurrent === !!item.current;
+}
+
+// Devuelve capturas con ocurrencias del mismo tramo; item es el tramo y captures las capturas resumidas.
+function eventHistoryPreviewCaptureIds(item, captures) {
+    const matches = captures.filter(capture => item.ids.includes(capture.id) &&
+        capture.records.some(record => eventHistoryPreviewMatchesItem(record.states, item))).map(capture => capture.id);
+    return matches.length ? matches : item.ids;
+}
+
+// Limita las marcas visibles a la fase, magnitud y tipo seleccionados; markers son las marcas FAST.
+function eventHistoryPreviewLaneMarkers(markers, item) {
+    return markers.filter(marker => marker.state && eventHistoryPreviewMatchesItem(marker.state, item));
+}
+
+// Filtra ocurrencias con las fases y magnitudes visibles; signals contiene claves como vr e is.
+function eventHistoryPreviewVisibleMarkers(markers, item, signals) {
+    return markers.filter(marker => {
+        const state = marker.state;
+        if (!state) return false;
+        if (state.subject === 4) return item.subject === 4;
+        const phase = ["r", "s", "t", "n"][state.subject];
+        if (!phase) return false;
+        const current = !!(state.isCurrent || state.isPoint && state.pointType === 3);
+        return signals.has((current ? "i" : "v") + phase);
+    });
 }
 
 // Inicializa la ventana independiente del visor original; no recibe parametros.
@@ -62,17 +96,120 @@ function initEventHistoryPreview() {
     $("#eventHistoryPreviewPan").on("change", function () {
         eventHistoryPreview.pan = this.checked;
         for (const chart of eventHistoryPreview.charts) {
-            chart.options.zoomEnabled = !this.checked; chart.options.panEnabled = this.checked; chart.render();
+            chart.options.zoomEnabled = chart.zoomEnabled = !this.checked;
+            chart.options.panEnabled = chart.panEnabled = this.checked; chart.render();
         }
+        $("#eventHistoryPreview .eventHistoryPanButton").toggleClass("active", this.checked).attr("aria-pressed", String(this.checked));
     });
     $("#eventHistoryPreviewLink").on("change", function () {
         if (this.checked) setEventHistoryPreviewRange(eventHistoryPreview.range);
     });
+    $("#eventHistoryPreviewTall").on("change", function () {
+        $("#eventHistoryPreview").toggleClass("eventHistoryTallCharts", this.checked);
+        requestAnimationFrame(() => eventHistoryPreview.charts.forEach(chart => chart.render()));
+    });
     initEventHistorySignalControls();
+    initEventHistoryChartTools();
     $("#eventHistoryPreviewDetails").on("click", () => {
         const event = eventHistoryPreview.event;
         if (!event) return;
         closeEventHistoryPreview(); showAppPage("gridEvents"); loadGridEvent({i: event.id, t: event.timestamp});
+    });
+}
+
+// Instala controles independientes en FAST y Wave; no recibe parametros.
+function initEventHistoryChartTools() {
+    for (const [target, title] of [["eventHistoryPreviewFast", "FAST"], ["eventHistoryPreviewWave", "oscilografía"]]) {
+        const chart = $("#" + target), tools = $("<div class='eventHistoryChartTools d-none'>");
+        chart.wrap("<div class='eventHistoryChartFrame'></div>");
+        const button = (icon, label) => $("<button type='button' class='btn btn-sm btn-outline-secondary materialIconButton'>")
+            .attr({title: label + " " + title, "aria-label": label + " " + title}).html(materialIconSvg(icon, "controlIcon"));
+        const expand = button("fullscreen", "Ampliar").on("click", () => {
+            chart.parent().toggleClass("eventHistoryChartExpanded");
+            expand.attr("aria-pressed", String(chart.parent().hasClass("eventHistoryChartExpanded")));
+            eventHistoryPreview.charts.find(item => item.options.signalTarget === target)?.render();
+        });
+        const pan = button("open_with", "Mover").addClass("eventHistoryPanButton").attr("aria-pressed", "false").on("click", () => {
+            $("#eventHistoryPreviewPan").prop("checked", !eventHistoryPreview.pan).trigger("change");
+        });
+        const reset = button("autorenew", "Restablecer zoom de").on("click", () => {
+            const current = eventHistoryPreview.charts.find(item => item.options.signalTarget === target);
+            if (!current) return;
+            if ($("#eventHistoryPreviewLink").prop("checked")) {
+                eventHistoryPreview.viewMode = "all"; setEventHistoryPreviewRange(null); renderEventHistoryPreviewSections();
+            } else {
+                const limits = eventHistoryPreviewBounds();
+                current.options.axisX.viewportMinimum = limits[0]; current.options.axisX.viewportMaximum = limits[1]; updateEventHistorySignals();
+            }
+        });
+        const settings = $("<details class='eventHistoryChartSettings'><summary title='Escalas' aria-label='Escalas'>" + materialIconSvg("settings", "controlIcon") + "</summary></details>");
+        const form = $("<form class='eventHistoryChartScale'>");
+        for (const [key, label] of [["vmin", "V mín"], ["vmax", "V máx"], ["imin", "I mín"], ["imax", "I máx"]]) {
+            const input = $("<input type='number' step='any' class='form-control form-control-sm'>").attr({name: key, "aria-label": label});
+            const calculate = $("<button type='button' class='btn btn-sm btn-outline-secondary'>").attr({title: "Calcular " + label, "aria-label": "Calcular " + label})
+                .html(materialIconSvg("autorenew", "controlIcon")).on("click", () => {
+                    const current = eventHistoryPreview.charts.find(item => item.options.signalTarget === target);
+                    if (!current) return;
+                    const axis = eventHistoryPreviewAxis(current.options.data, key[0] === "v" ? "voltage" : "current", eventHistoryChartSignals(current), undefined, undefined, eventHistoryChartRange(current));
+                    input.val(Number(axis[key.endsWith("min") ? "minimum" : "maximum"].toPrecision(8))).data("manual", true);
+                });
+            form.append($("<label>").text(label).append(input, calculate));
+        }
+        const shortcuts = $("<div class='eventHistoryChartShortcuts' role='group' aria-label='Señales visibles'>");
+        for (const [label, keys] of [["V", ["vr","vs","vt","vn"]], ["I", ["ir","is","it","inn"]],
+            ...["R","S","T","N"].map((phase, index) => [phase, eventHistorySignalDefinitions().filter(signal => signal[4] === index).map(signal => signal[1])])]) {
+            const toggle = $("<button type='button' class='btn btn-sm btn-outline-secondary'>").text(label).attr("aria-label", "Alternar " + label).on("click", () => {
+                const current = eventHistoryPreview.charts.find(item => item.options.signalTarget === target);
+                if (!current) return;
+                const available = new Set(current.options.data.map(series => series.signalKey));
+                eventHistoryPreview.chartSignals[target] = toggleEventHistorySignals(eventHistoryChartSignals(current), keys.filter(key => available.has(key)));
+                updateEventHistorySignals(); syncEventHistoryChartSettings(form, target);
+            });
+            toggle.data("signals", keys); shortcuts.append(toggle);
+        }
+        form.append(shortcuts, $("<button type='submit' class='btn btn-sm btn-primary me-1'>").text("Aplicar"),
+            $("<button type='button' class='btn btn-sm btn-outline-secondary'>").text("Automático").on("click", () => {
+                eventHistoryPreview.chartLimits[target] = {}; updateEventHistorySignals(); syncEventHistoryChartSettings(form, target);
+            }));
+        settings.find("summary").on("click", () => { if (!settings.prop("open")) syncEventHistoryChartSettings(form, target); });
+        form.on("submit", event => {
+            event.preventDefault();
+            const limits = {};
+            form.find("input").each(function () { if ($(this).data("manual") && this.value !== "") limits[this.name] = Number(this.value); });
+            if ((limits.vmin != null && limits.vmax != null && limits.vmin >= limits.vmax) ||
+                (limits.imin != null && limits.imax != null && limits.imin >= limits.imax)) {
+                form.find("input").get(0).setCustomValidity("El mínimo debe ser menor al máximo."); form.find("input").get(0).reportValidity(); return;
+            }
+            form.find("input").get(0).setCustomValidity("");
+            eventHistoryPreview.chartLimits[target] = limits; settings.removeAttr("open"); updateEventHistorySignals();
+        });
+        form.on("input", "input", function () { $(this).data("manual", this.value !== ""); form.find("input").get(0).setCustomValidity(""); });
+        settings.append(form);
+        const save = button("save", "Guardar imagen de").on("click", () => {
+            eventHistoryPreview.charts.find(item => item.options.signalTarget === target)?.exportChart({format: "png"});
+        });
+        tools.append(expand, pan, reset, settings, save); chart.after(tools);
+    }
+}
+
+// Actualiza limites y accesos del panel; form es el formulario y target identifica la grafica.
+function syncEventHistoryChartSettings(form, target) {
+    const chart = eventHistoryPreview.charts.find(item => item.options.signalTarget === target);
+    if (!chart) return;
+    const limits = eventHistoryPreview.chartLimits[target] || {};
+    for (const [prefix, kind] of [["v", "voltage"], ["i", "current"]]) {
+        const axis = eventHistoryPreviewAxis(chart.options.data, kind, eventHistoryChartSignals(chart), limits[prefix + "min"], limits[prefix + "max"], eventHistoryChartRange(chart));
+        for (const [suffix, property] of [["min", "minimum"], ["max", "maximum"]]) {
+            const key = prefix + suffix, input = form.find("[name=" + key + "]");
+            input.val(Number(axis[property].toPrecision(8))).data("manual", limits[key] != null)
+                .attr("title", limits[key] != null ? "Límite manual" : "Límite automático");
+        }
+    }
+    form.find(".eventHistoryChartShortcuts button").each(function () {
+        const available = new Set(chart.options.data.map(series => series.signalKey));
+        const keys = $(this).data("signals").filter(key => available.has(key)), selected = keys.filter(key => eventHistoryChartSignals(chart).has(key)).length;
+        $(this).prop("disabled", !keys.length).toggleClass("active", keys.length > 0 && selected === keys.length).toggleClass("signalPartial", selected > 0 && selected < keys.length)
+            .attr("aria-pressed", keys.length > 0 && selected === keys.length ? "true" : selected ? "mixed" : "false");
     });
 }
 
@@ -81,12 +218,15 @@ function cancelEventHistoryPreview() {
     ++eventHistoryPreview.token;
     eventHistoryPreview.controller?.abort(); eventHistoryPreview.controller = null;
     for (const chart of eventHistoryPreview.charts) chart.destroy();
+    $("#eventHistoryPreviewFast, #eventHistoryPreviewWave").addClass("d-none");
+    $("#eventHistoryPreview .eventHistoryChartTools").addClass("d-none");
+    $("#eventHistoryPreview .eventHistoryChartFrame").removeClass("eventHistoryChartExpanded");
     eventHistoryPreview.charts = []; eventHistoryPreview.event = null; eventHistoryPreview.waves = [];
     eventHistoryPreview.events = []; eventHistoryPreview.fastSegments = []; eventHistoryPreview.waveSegments = [];
     eventHistoryPreview.markers = []; eventHistoryPreview.range = null; eventHistoryPreview.loading = false;
     eventHistoryPreview.sections = []; eventHistoryPreview.viewMode = "auto";
     $("#eventHistoryPreviewSections, #eventHistoryPreviewSectionStatus").empty();
-    $("#eventHistoryPreviewRecords").empty();
+    $("#eventHistoryPreviewRecords").addClass("d-none").find("tbody").empty();
     $("#eventHistoryPreviewWarnings").empty();
     $("#eventHistoryPreviewDetails").prop("disabled", true);
 }
@@ -103,6 +243,7 @@ function openEventHistoryPreview(key, edge = "start", source = null) {
     const item = source || eventHistory.result?.intervals.find(item => item.key === key);
     if (!item) return;
     cancelEventHistoryPreview(); disposeEventHistoryTooltips();
+    eventHistoryPreview.chartSignals = {}; eventHistoryPreview.chartLimits = {};
     eventHistory.selected = key; eventHistoryPreview.item = item; eventHistoryPreview.edge = edge;
     eventHistoryPreview.signals = new Set(eventHistorySignalDefinitions().filter(signal =>
         signal[3] === (item.current ? "current" : "voltage") && (item.subject < 4 ? signal[4] === item.subject : signal[4] < 3)).map(signal => signal[1]));
@@ -110,7 +251,7 @@ function openEventHistoryPreview(key, edge = "start", source = null) {
     $("#eventHistoryPreviewTitle").text(eventHistoryLaneName(item.lane) + " · " + eventHistoryName(item));
     $("#eventHistoryPreviewInfo").text(eventHistoryTooltip(item).split("\n").slice(1, 4).join(" · "));
     const select = $("#eventHistoryPreviewCapture").empty();
-    for (const id of item.ids) select.append($("<option>").val(id).text("Captura #" + id));
+    for (const id of eventHistoryPreviewCaptureIds(item, eventHistory.captures)) select.append($("<option>").val(id).text("Captura #" + id));
     select.val(eventHistoryPreviewSource(item, eventHistory.captures, edge));
     $("#eventHistoryPreviewFastStatus").text("Preparando vista previa...");
     $("#eventHistoryPreviewWaveStatus").text("");
@@ -144,7 +285,7 @@ function initEventHistorySignalControls() {
         const group = $("<div class='btn-group btn-group-sm' role='group'>").attr("aria-label", label);
         if (kind === "phase") group.append($("<span class='eventHistorySignalLabel'>").text(label));
         else group.append($("<button type='button' class='btn btn-outline-secondary'>").text(kind === "voltage" ? "V" : "I")
-            .attr({"data-signals": definitions.filter(signal => signal[3] === kind).map(signal => signal[1]).join(","), "data-select-only": "true", "aria-label": "Todas las senales de " + label.toLowerCase()}));
+            .attr({"data-signals": definitions.filter(signal => signal[3] === kind).map(signal => signal[1]).join(","), "data-select-only": "false", "aria-label": "Todas las senales de " + label.toLowerCase()}));
         for (const [phase, index] of ["R", "S", "T", "N"].map((phase, index) => [phase, index])) {
             const keys = definitions.filter(signal => signal[4] === index && (kind === "phase" || signal[3] === kind)).map(signal => signal[1]);
             group.append($("<button type='button' class='btn btn-outline-secondary'>").text(phase)
@@ -154,6 +295,7 @@ function initEventHistorySignalControls() {
     }
     host.on("click", "button[data-signals]", function () {
         eventHistoryPreview.signals = toggleEventHistorySignals(eventHistoryPreview.signals, this.dataset.signals.split(","), this.dataset.selectOnly === "true");
+        eventHistoryPreview.chartSignals = {};
         updateEventHistorySignals();
     });
 }
@@ -170,22 +312,59 @@ function updateEventHistorySignals() {
     $("#eventHistoryPreviewSignalStatus").text(!selection.size ? "Sin senales seleccionadas" :
         selection.has("vn") ? "Voltaje N (neutro-tierra): solo disponible en FAST." : "");
     for (const chart of eventHistoryPreview.charts) {
+        const chartSelection = eventHistoryChartSignals(chart);
         const range = $("#eventHistoryPreviewLink").prop("checked") ? eventHistoryPreview.range : null;
         const minimum = range?.[0] ?? chart.axisX?.[0]?.get("viewportMinimum"), maximum = range?.[1] ?? chart.axisX?.[0]?.get("viewportMaximum");
         if (Number.isFinite(minimum) && Number.isFinite(maximum)) {
             chart.options.axisX.viewportMinimum = minimum; chart.options.axisX.viewportMaximum = maximum;
         }
-        const data = chart.options.data, voltage = data.some(series => series.signalKind === "voltage" && selection.has(series.signalKey));
-        const current = data.some(series => series.signalKind === "current" && selection.has(series.signalKey));
+        const data = chart.options.data, voltage = data.some(series => series.signalKind === "voltage" && chartSelection.has(series.signalKey));
+        const current = data.some(series => series.signalKind === "current" && chartSelection.has(series.signalKey));
         chart.options.legend.maxWidth = Math.max(120, document.getElementById(chart.options.signalTarget).clientWidth - 100);
-        chart.options.axisY.title = voltage ? "Tension (V)" : current ? "Corriente (A)" : "";
-        chart.options.axisY2 = {title: "Corriente (A)"};
+        const limits = eventHistoryPreview.chartLimits[chart.options.signalTarget] || {};
+        const voltageAxis = eventHistoryPreviewAxis(data, "voltage", chartSelection, limits.vmin, limits.vmax, eventHistoryChartRange(chart));
+        const currentAxis = eventHistoryPreviewAxis(data, "current", chartSelection, limits.imin, limits.imax, eventHistoryChartRange(chart));
+        chart.options.axisY = {...(voltage ? voltageAxis : currentAxis), title: voltage ? "Tension (V)" : current ? "Corriente (A)" : "", labelFontSize: 11, titleFontSize: 12};
+        chart.options.axisY2 = {...currentAxis, title: "Corriente (A)", labelFontSize: 11, titleFontSize: 12};
         for (const series of data) {
-            series.visible = selection.has(series.signalKey);
+            series.visible = chartSelection.has(series.signalKey);
             series.axisYType = series.signalKind === "current" && voltage ? "secondary" : "primary";
         }
         chart.render();
     }
+    if (eventHistoryPreview.item) renderEventHistoryPreviewRecords(eventHistoryPreviewVisibleMarkers(
+        eventHistoryPreview.markers, eventHistoryPreview.item, selection), eventHistoryPreview.item.start);
+}
+
+// Devuelve la seleccion local de chart o la global, limitada a las series disponibles.
+function eventHistoryChartSignals(chart) {
+    const selected = eventHistoryPreview.chartSignals[chart.options.signalTarget] || eventHistoryPreview.signals;
+    return new Set(chart.options.data.map(series => series.signalKey).filter(key => selected.has(key)));
+}
+
+// Obtiene el intervalo visible de chart en milisegundos relativos.
+function eventHistoryChartRange(chart) {
+    const axis = chart.options.axisX;
+    return Number.isFinite(axis.viewportMinimum) && Number.isFinite(axis.viewportMaximum) ? [axis.viewportMinimum, axis.viewportMaximum] : null;
+}
+
+// Calcula limites con margen; data y selection son series visibles, kind la magnitud, minimum/maximum limites manuales y range el zoom.
+function eventHistoryPreviewAxis(data, kind, selection, minimum, maximum, range = null) {
+    let low = Infinity, high = -Infinity;
+    for (const series of data) {
+        if (series.signalKind !== kind || !selection.has(series.signalKey)) continue;
+        for (const point of series.dataPoints) if ((!range || point.x >= range[0] && point.x <= range[1]) && typeof point.y === "number" && Number.isFinite(point.y)) {
+            low = Math.min(low, point.y); high = Math.max(high, point.y);
+        }
+    }
+    if (!Number.isFinite(low)) { low = 0; high = 1; }
+    const margin = (high - low || Math.abs(high) || 1) * 0.05;
+    let lower = minimum ?? (low === 0 ? 0 : low - margin), upper = maximum ?? high + margin;
+    if (lower >= upper) {
+        if (minimum == null) lower = upper - Math.max(Math.abs(upper) * .1, 1);
+        else if (maximum == null) upper = lower + Math.max(Math.abs(lower) * .1, 1);
+    }
+    return {minimum: lower, maximum: upper};
 }
 
 // Amplia la ventana sin cambiar datos ni zoom; expanded indica si ocupa toda el area disponible.
@@ -193,7 +372,7 @@ function setEventHistoryPreviewFullscreen(expanded) {
     const modal = document.getElementById("eventHistoryPreview"), dialog = modal.querySelector(".modal-dialog");
     dialog.classList.toggle("modal-fullscreen", expanded);
     const label = expanded ? "Restaurar ventana" : "Pantalla completa";
-    $("#eventHistoryPreviewExpand").attr({"aria-pressed": String(expanded), "aria-label": label, title: label}).html(expanded ? "&#x2922;" : "&#x26F6;");
+    $("#eventHistoryPreviewExpand").attr({"aria-pressed": String(expanded), "aria-label": label, title: label}).html(materialIconSvg(expanded ? "fullscreen_exit" : "fullscreen", "controlIcon"));
     requestAnimationFrame(updateEventHistorySignals);
 }
 
@@ -240,8 +419,10 @@ function renderEventHistoryPreviewSections() {
     });
     $("#eventHistoryPreviewFull").toggleClass("active", state.viewMode === "all").attr("aria-pressed", String(state.viewMode === "all"));
     const count = state.sections.length;
-    $("#eventHistoryPreviewSectionStatus").text(!count ? "" : state.viewMode === "all" ? "Todos los tramos · " + count :
-        state.viewMode === "custom" ? "Zoom personalizado · " + count + " tramos disponibles" : "Tramo " + (selected + 1) + " de " + count);
+    const sectionText = !count ? "" : state.viewMode === "all" ? "Todos los tramos · " + count :
+        state.viewMode === "custom" ? "Zoom personalizado · " + count + " tramos disponibles" : "Tramo " + (selected + 1) + " de " + count;
+    const start = state.range?.[0] ?? (selected >= 0 ? state.sections[selected].start : 0);
+    $("#eventHistoryPreviewSectionStatus").text(sectionText + (count ? " · Desde " + new Date(state.item.start + start).toLocaleString("es-AR") : ""));
 }
 
 // Une segmentos timestamp/samples respecto de origin en ms; maxGap corta huecos sin interpolar ni duplicar muestras.
@@ -271,7 +452,8 @@ function collectEventHistoryMarkers(events, origin) {
     for (const event of events) for (const record of gridEventRecords(event)) {
         const state = record.states, at = event.timestamp - origin + record.offsetMs;
         const key = [Math.round(at * 10), state.subject, state.isCurrent, state.isPoint, state.pointType, state.previous, state.current].join(":");
-        if (!markers.has(key)) markers.set(key, {at, state, durationMs: state.isPoint ? record.previousDurationMs : 0});
+        if (!markers.has(key)) markers.set(key, {at, state, startup: event.startup && !state.isPoint && state.previous === 0,
+            durationMs: state.isPoint ? record.previousDurationMs : 0});
     }
     return [...markers.values()].sort((a, b) => a.at - b.at);
 }
@@ -279,8 +461,39 @@ function collectEventHistoryMarkers(events, origin) {
 // Describe una marca decodificada; marker contiene sujeto, estados y tipo puntual.
 function eventHistoryMarkerName(marker) {
     const state = marker.state;
-    return gridRecordSubject(state.subject, state.pointType) + " · " + (state.isPoint ? gridPointName(state.pointType) :
-        gridStateName(state.previous, state.subject) + " → " + gridStateName(state.current, state.subject));
+    const next = state.current ? gridStateName(state.current, state.subject) : "Sin estado registrado";
+    const previous = marker.startup ? "Arranque" : state.previous ? gridStateName(state.previous, state.subject) : "Sin estado previo";
+    return gridRecordSubject(state.subject, state.pointType) + " · " + (state.isPoint ? gridPointName(state.pointType) : previous + " → " + next);
+}
+
+// Arma la tabla compacta en orden temporal, con origin como fecha Unix del cero.
+function renderEventHistoryPreviewRecords(markers, origin) {
+    const body = $("#eventHistoryPreviewRecords").removeClass("d-none").find("tbody").empty();
+    const rows = markers.some(marker => Math.abs(marker.at) < 0.05) ? markers :
+        [...markers, {at: 0, durationMs: 0}].sort((a, b) => a.at - b.at);
+    for (const marker of rows) {
+        const date = new Date(origin + marker.at).toLocaleString("es-AR");
+        const time = $("<th scope='row'>").append($("<button type='button' class='btn btn-link btn-sm'>").text(eventHistoryPreviewRelativeTime(marker.at))
+            .attr("title", date).on("click", () => {
+                eventHistoryPreview.viewMode = "custom";
+                setEventHistoryPreviewRange([marker.at - 50, marker.at + Math.max(0, marker.durationMs) + 50]);
+                renderEventHistoryPreviewSections();
+            }));
+        const dateCell = $("<td class='text-nowrap'>").text(date);
+        const occurrence = $("<td>").text(marker.state ? eventHistoryMarkerName(marker) : "Inicio del tramo");
+        if (marker.durationMs > 0) occurrence.append($("<small class='ms-1 text-muted'>").text(formatGridDuration(marker.durationMs)));
+        body.append($("<tr>").append(time, dateCell, occurrence));
+    }
+}
+
+// Formatea un instante relativo con unidades legibles; milliseconds es el offset respecto del evento.
+function eventHistoryPreviewRelativeTime(milliseconds) {
+    const sign = milliseconds < -0.05 ? "−" : milliseconds > 0.05 ? "+" : "";
+    const value = Math.abs(milliseconds), seconds = value / 1000;
+    if (value < 60000) return sign + seconds.toFixed(3).replace(".", ",") + " s";
+    const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60);
+    const remainder = (seconds % 60).toFixed(3).replace(".", ",");
+    return sign + (hours ? hours + " h " : "") + minutes + " min " + remainder + " s";
 }
 
 // Calcula el rango completo de muestras y bordes conocidos; no recibe parametros.
@@ -307,6 +520,7 @@ function setEventHistoryPreviewRange(range, source = null) {
             if (chart !== source || !range) chart.render();
         }
     } finally { state.syncing = false; }
+    updateEventHistorySignals();
 }
 
 // Dibuja todas las capturas cargadas y sus marcas en el mismo tiempo; no recibe parametros.
@@ -317,27 +531,27 @@ function renderEventHistoryPreview() {
     for (const chart of state.charts) chart.destroy();
     state.charts = [];
     state.markers = collectEventHistoryMarkers(state.events, origin);
-    const records = $("#eventHistoryPreviewRecords").empty();
-    for (const marker of state.markers) records.append($("<button type='button' class='btn btn-sm btn-outline-secondary'>")
-        .text((marker.at / 1000).toFixed(3) + " s · " + eventHistoryMarkerName(marker))
-        .on("click", () => {
-            state.viewMode = "custom";
-            setEventHistoryPreviewRange([marker.at - 50, marker.at + Math.max(0, marker.durationMs) + 50]); renderEventHistoryPreviewSections();
-        }));
+    renderEventHistoryPreviewRecords(eventHistoryPreviewVisibleMarkers(state.markers, state.item, state.signals), origin);
     const definitions = [[state.fastSegments, "eventHistoryPreviewFast", 30, false], [state.waveSegments, "eventHistoryPreviewWave", 0.25, true]];
     for (const [segments, target, gap, wave] of definitions) {
-        if (!segments.length) continue;
         const samples = mergeEventHistorySamples(segments, origin, gap);
+        $("#" + target).toggleClass("d-none", !samples.length);
+        $("#" + target).siblings(".eventHistoryChartTools").toggleClass("d-none", !samples.length);
+        if (!samples.length) continue;
         const stripLines = [{value: 0, label: "Inicio", color: "#555", labelFontSize: 10}];
         if (state.item.endKnown) stripLines.push({value: state.item.end - origin, label: "Retorno", color: "#278447", labelFontSize: 10});
         for (const marker of state.markers) stripLines.push({value: marker.at, color: "#999", lineDashType: "dash", thickness: 1});
         const chart = new CanvasJS.Chart(target, {signalTarget: target, animationEnabled: false, zoomEnabled: !state.pan, panEnabled: state.pan,
-            axisX: {title: "Tiempo desde el inicio del evento (ms)", viewportMinimum: limits[0], viewportMaximum: limits[1], stripLines},
+            axisX: {title: "Hora local / tiempo relativo (ms)", labelFontSize: 11, titleFontSize: 12, viewportMinimum: limits[0], viewportMaximum: limits[1], stripLines,
+                labelFormatter: event => {
+                    const range = state.range || limits;
+                    return range[1] - range[0] > 1000 ? new Date(origin + event.value).toLocaleTimeString("es-AR") : event.value.toFixed(0) + " ms";
+                }},
             axisY: {title: state.item.current ? "Corriente (A)" : "Tension (V)"},
             toolTip: chartTooltip.options({title: wave ? "Oscilografía" : "FAST RMS", digits: wave ? 3 : 2, origin,
                 markers: () => state.markers.map(marker => ({...marker, label: eventHistoryMarkerName(marker), priority: marker.state.subject === 4 ? 0 : 1}))}),
             legend: {fontSize: 10, verticalAlign: "top", horizontalAlign: "left", cursor: "pointer", itemclick: event => {
-                state.signals = toggleEventHistorySignals(state.signals, [event.dataSeries.signalKey]); updateEventHistorySignals();
+                state.chartSignals[target] = toggleEventHistorySignals(eventHistoryChartSignals(chart), [event.dataSeries.signalKey]); updateEventHistorySignals();
             }}, rangeChanged: event => {
                 if (state.syncing) return;
                 const axis = event.axisX?.[0], range = event.trigger === "reset" ? null :
@@ -345,8 +559,11 @@ function renderEventHistoryPreview() {
                 if (range && !range.every(Number.isFinite)) return;
                 state.range = range;
                 state.viewMode = range ? "custom" : "all";
+                const selectedRange = range || eventHistoryPreviewBounds();
+                chart.options.axisX.viewportMinimum = selectedRange[0]; chart.options.axisX.viewportMaximum = selectedRange[1];
                 renderEventHistoryPreviewSections();
                 if ($("#eventHistoryPreviewLink").prop("checked")) setEventHistoryPreviewRange(range, chart);
+                else updateEventHistorySignals();
             }, data: eventHistorySignalDefinitions(wave).map(([name, key, color, kind]) => ({type: "line", name, color,
                 signalKey: key, signalKind: kind, signalUnit: kind === "current" ? "A" : "V",
                 shortName: (kind === "current" ? "I " : "V ") + (key === "inn" ? "N" : key.slice(1).toUpperCase()),
@@ -392,6 +609,8 @@ async function loadEventHistoryPreviewCapture() {
             try {
                 const info = await loadCachedWaveIndex(event, scope, controller.signal);
                 if (token !== state.token) return;
+                if (info.pending || info.unavailable || event.lateWaveLookup && !info.captures?.length)
+                    failures.push("FAST #" + event.id + ": hay oscilografías pendientes o no disponibles.");
                 for (const capture of info.captures || []) {
                     const key = [capture.id, capture.version, capture.triggerUs, capture.endUs].join(":");
                     if (seenWaves.has(key)) continue;
@@ -412,14 +631,17 @@ async function loadEventHistoryPreviewCapture() {
                 failures.push("Indice Wave #" + event.id + ": " + error.message);
             }
         }
-        const samples = state.waves.reduce((sum, wave) => sum + wave.samples.length, 0);
+        const samples = state.waves.reduce((sum, wave) => sum + wave.samples.filter(sample => Number.isFinite(sample.vr)).length, 0);
         $("#eventHistoryPreviewWaveStatus").text(state.waves.length ? state.waves.length + " oscilografias · " + samples + " muestras Wave" +
-            (state.waves.some(wave => wave.invalidPackets) ? " · hay paquetes invalidos" : "") : "Sin oscilografia disponible.");
+            (state.waves.some(wave => wave.partial || wave.invalidPackets) ? " · hay oscilografías parciales" : "") :
+            failures.length ? "No se pudo verificar la disponibilidad de todas las oscilografías." :
+                "Las capturas de este tramo no tienen oscilografías asociadas.");
         $("#eventHistoryPreviewWarnings").text(failures.length ? "Lecturas pendientes: " + failures.join("; ") : "");
     } catch (error) {
         if (token === state.token && !controller.signal.aborted) $("#eventHistoryPreviewWarnings").text(error.message);
     } finally { if (token === state.token) state.loading = false; }
 }
 
-if (typeof module !== "undefined") module.exports = {eventHistoryPreviewSource, mergeEventHistorySamples, collectEventHistoryMarkers, groupEventHistoryPreviewSections,
-    eventHistorySignalDefinitions, toggleEventHistorySignals};
+if (typeof module !== "undefined") module.exports = {eventHistoryPreviewSource, eventHistoryPreviewMatchesItem, eventHistoryPreviewCaptureIds,
+    eventHistoryPreviewLaneMarkers, eventHistoryPreviewVisibleMarkers, eventHistoryPreviewRelativeTime, mergeEventHistorySamples, collectEventHistoryMarkers, groupEventHistoryPreviewSections,
+    eventHistorySignalDefinitions, toggleEventHistorySignals, eventHistoryPreviewAxis};

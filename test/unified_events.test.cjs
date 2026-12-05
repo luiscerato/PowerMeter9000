@@ -17,7 +17,7 @@ assert.equal(codec.decodeGridStates(1024 | 1 << 3 | 5 << 6).isCurrent,true);
 assert.equal(codec.gridStateName(5,0),'Alta corriente');
 for (const version of [1,2,3]) {
     const old = fixture.slice(); old[0] = version;
-    assert.throws(() => codec.decodeGridEvent(old.buffer),/no se admiten/);
+    assert.throws(() => codec.decodeGridEvent(old.buffer),/Formato de evento no reconocido/);
 }
 const damaged = fixture.slice(); damaged[2048+18] ^= 1;
 assert.equal(codec.decodeGridEvent(damaged.buffer).invalidPages,1);

@@ -1,4 +1,6 @@
 #include "history_read_session.h"
+#include "read_copy_guard.h"
+#include "../web/data_read_channel.h"
 #include "ESPAsyncWebServer.h"
 #include "../memory_diagnostics.h"
 #include <new>
@@ -31,15 +33,27 @@ void HistoryReadSession::getTimings(HistoryReadTimings& output)
 	portEXIT_CRITICAL(&historyReadMetricsMux);
 }
 
-// Reserva recursos de esta descarga y dispara una tarea que lee NAND con prioridad baja.
-bool HistoryReadSession::begin(NandPartition& partition, const HistoryReadPlan& plan, const uint8_t* activeSnapshot)
+// Reserva recursos para la descarga; poll avanza la lectura sin crear otra tarea.
+bool HistoryReadSession::begin(NandPartition& partition, const HistoryReadPlan& plan, const uint8_t* activeSnapshot,
+	void* snapshotOwner, void (*releaseSnapshotOwner)(void*))
 {
-	if (active || taskHandle || !partition.isEnabled() || (!plan.storedPageCount && !plan.includesActivePage)) return false;
-	const size_t pagesBytes = (bufferCount + (plan.includesActivePage ? 1U : 0U)) * pageSize;
-	if (!memoryHasRoom(3072, pagesBytes + 512 + 16 * 1024)) return false;
+	if (!isAvailable() || !partition.isEnabled() || (!plan.storedPageCount && !plan.includesActivePage)) {
+		if (snapshotOwner && releaseSnapshotOwner) releaseSnapshotOwner(snapshotOwner);
+		return false;
+	}
+	const size_t responseBufferBytes = 2 * CONFIG_LWIP_TCP_MSS + 512;
+	const size_t allocationBytes = pageSize + responseBufferBytes;
+	if (!memoryHasRoom(allocationBytes, pageSize + responseBufferBytes + 16 * 1024)) {
+		if (snapshotOwner && releaseSnapshotOwner) releaseSnapshotOwner(snapshotOwner);
+		return false;
+	}
 	releaseBuffers();
+	this->activeSnapshot = plan.includesActivePage ? activeSnapshot : nullptr;
+	this->snapshotOwner = plan.includesActivePage ? snapshotOwner : nullptr;
+	this->releaseSnapshotOwner = plan.includesActivePage ? releaseSnapshotOwner : nullptr;
 	for (uint8_t index = 0; index < bufferCount; ++index) {
 		buffers[index] = new (std::nothrow) uint8_t[pageSize];
+		trackAllocation(buffers[index], pageSize, "historyRead");
 		if (!buffers[index]) {
 			Serial.printf("[history] start failed session=%p reason=buffer_alloc index=%u heap=%u\n",
 				this, index, ESP.getFreeHeap());
@@ -47,14 +61,7 @@ bool HistoryReadSession::begin(NandPartition& partition, const HistoryReadPlan& 
 			return false;
 		}
 	}
-	if (plan.includesActivePage) {
-		snapshot = new (std::nothrow) uint8_t[pageSize];
-		if (!snapshot || !activeSnapshot) {
-			releaseBuffers();
-			return false;
-		}
-		memcpy(snapshot, activeSnapshot, pageSize);
-	}
+	if (plan.includesActivePage && !activeSnapshot) { releaseBuffers(); return false; }
 	freeQueue = xQueueCreateStatic(bufferCount, sizeof(uint8_t), freeQueueData, &freeQueueStorage);
 	readyQueue = xQueueCreateStatic(bufferCount, sizeof(uint8_t), readyQueueData, &readyQueueStorage);
 	completionQueue = xQueueCreateStatic(1, sizeof(NandIoResult), completionQueueData, &completionQueueStorage);
@@ -79,25 +86,27 @@ bool HistoryReadSession::begin(NandPartition& partition, const HistoryReadPlan& 
 	currentBuffer = bufferCount;
 	currentLength = currentOffset = 0;
 	producerFailed = false;
+	readPending = false;
+	producerBufferReady = false;
+	submitWaiting = false;
+	readRequestId = 0;
+	nandFailureCount = invalidPageCount = lastReadElapsedUs = 0;
+	startedMs = millis();
+	stopReason = "complete";
 	waitingForBuffer = false;
 	bufferWaitStartedUs = 0;
 	lastConsumerMs = millis();
 	portENTER_CRITICAL(&historyReadMetricsMux);
 	sessionMetrics = {};
 	portEXIT_CRITICAL(&historyReadMetricsMux);
-	active = true;
 	if (++sessionId == 0) ++sessionId;
 	Serial.printf("[history] start session=%p pages=%lu bytes=%lu activePage=%u range=%lu..%lu heap=%u minHeap=%u\n",
 		this, (unsigned long)totalPhysicalPages, (unsigned long)totalBytes,
 		plan.includesActivePage ? 1U : 0U, (unsigned long)fromTimestamp,
 		(unsigned long)toTimestamp, ESP.getFreeHeap(), ESP.getMinFreeHeap());
-	if (xTaskCreatePinnedToCore(readTaskEntry, "historyRead", 3072, this, 1, &taskHandle, tskNO_AFFINITY) != pdPASS) {
-		active = false;
-		taskHandle = nullptr;
-		Serial.printf("[history] start failed session=%p reason=task_create heap=%u\n", this, ESP.getFreeHeap());
-		releaseBuffers();
-		return false;
-	}
+	retainDataRead();
+	active = true;
+	taskRunning = true;
 	return true;
 }
 
@@ -112,9 +121,10 @@ void HistoryReadSession::getMetrics(HistoryReadSessionMetrics& output)
 // Entrega bytes en orden al servidor web, sin tocar NAND desde el callback asincronico.
 size_t HistoryReadSession::copyChunk(uint8_t* destination, size_t maxLength, size_t offset, uint32_t id)
 {
-	if (id != sessionId || !active) return 0;
+	readCopyGuard copy(consumerCopying);
+	if (!copy || id != sessionId || !active) return 0;
 	if (offset >= totalBytes || !destination) { cancel(id); return 0; }
-	lastConsumerMs = millis();
+	const uint32_t startedMs = millis();
 	// Aprovecha la ventana TCP completa, sin cortar al final de cada pagina NAND.
 	maxLength = min(maxLength, size_t(CONFIG_LWIP_TCP_MSS) * 4);
 	size_t copied = 0;
@@ -122,7 +132,7 @@ size_t HistoryReadSession::copyChunk(uint8_t* destination, size_t maxLength, siz
 		if (currentBuffer == bufferCount) {
 			// Una cola vacia puede postergar HTTP hasta el poll TCP (~500 ms).
 			// El presupuesto de 20 ms se comparte entre paginas: sin espera activa ni acceso NAND aqui.
-			const uint32_t waitedMs = uint32_t(millis() - lastConsumerMs);
+			const uint32_t waitedMs = uint32_t(millis() - startedMs);
 			const TickType_t waitTicks = pdMS_TO_TICKS(waitedMs < 20 ? 20 - waitedMs : 0);
 			bool received = xQueueReceive(readyQueue, &currentBuffer, 0) == pdPASS;
 			if (!received) {
@@ -176,6 +186,7 @@ size_t HistoryReadSession::copyChunk(uint8_t* destination, size_t maxLength, siz
 		const size_t count = min(maxLength - copied, currentLength - currentOffset);
 		memcpy(destination + copied, buffers[currentBuffer] + currentOffset, count);
 		copied += count;
+		if (count) lastConsumerMs = millis();
 		currentOffset += count;
 		if (currentOffset == currentLength) {
 			xQueueSend(freeQueue, &currentBuffer, 0);
@@ -195,180 +206,134 @@ void HistoryReadSession::cancel(uint32_t id)
 	if (id == sessionId) active = false;
 }
 
-// Indica que no queda una respuesta ni una tarea usando los buffers de esta sesion.
+// Indica que no queda una respuesta ni una lectura activa usando los buffers.
 bool HistoryReadSession::isAvailable()
 {
-	return !active && !taskHandle;
+	return !active && !taskRunning;
 }
 
-// Ingresa a la tarea productora y se elimina al terminar la sesion.
-void HistoryReadSession::readTaskEntry(void* parameter)
+// Avanza una lectura de pagina sin bloquear; llamar periodicamente desde el loop principal.
+void HistoryReadSession::poll()
 {
-	static_cast<HistoryReadSession*>(parameter)->readTaskLoop();
-	vTaskDelete(nullptr);
-}
-
-// Precarga paginas de NAND y agrega la copia RAM congelada como ultima pagina del archivo.
-void HistoryReadSession::readTaskLoop()
-{
-	const uint32_t startedAtMs = millis();
-	uint32_t lastReadElapsedUs = 0;
-	uint32_t nandFailureCount = 0;
-	uint32_t invalidPageCount = 0;
-	const char* stopReason = "complete";
-	while (active && !producerFailed && producedBytes < totalBytes) {
-		uint8_t bufferIndex = 0;
-		if (xQueueReceive(freeQueue, &bufferIndex, pdMS_TO_TICKS(250)) != pdPASS) {
-			if (millis() - lastConsumerMs > 5000U) {
-				stopReason = "consumer_idle_timeout";
-				producerFailed = true;
-			}
-			continue;
-		}
-		bool ready = false;
-		const bool readPhysicalPage = remainingPhysicalPages != 0;
-		if (readPhysicalPage) {
-			NandIoResult result{};
-			const uint16_t readBlock = nextBlock;
-			const uint8_t readPage = nextPage;
-			while (xQueueReceive(completionQueue, &result, 0) == pdPASS) {}
-			bool submitted = false;
-			const uint32_t prepareStartedUs = micros();
-			const uint32_t submitStartedMs = millis();
-			while (active && !submitted && uint32_t(millis() - submitStartedMs) < 5000U) {
-				submitted = source->submitReadPage(nextBlock, nextPage, 0, buffers[bufferIndex], pageSize,
-					StoragePriority::low, completionQueue);
-				if (!submitted) {
-					if (uint32_t(millis() - lastConsumerMs) > 5000U) {
-						stopReason = "consumer_idle_submit";
-						producerFailed = true;
-						break;
-					}
-					else vTaskDelay(pdMS_TO_TICKS(10));
-				}
-			}
-			if (!submitted) {
-				if (active) stopReason = "submit_timeout";
-				producerFailed = true;
-				xQueueSend(freeQueue, &bufferIndex, 0);
-				break;
-			}
-
-			bool completed = false;
-			while (!completed) {
-				completed = xQueueReceive(completionQueue, &result, pdMS_TO_TICKS(250)) == pdPASS;
-				if (!completed && uint32_t(millis() - lastConsumerMs) > 5000U) {
-					stopReason = "consumer_idle_waiting_nand";
-					producerFailed = true;
-				}
-			}
-			if (!active || producerFailed) {
-				if (!strcmp(stopReason, "complete")) stopReason = "consumer_closed";
-				producerFailed = true;
-				break;
-			}
-			lastReadElapsedUs = result.elapsedUs;
-			recordHistoryTiming(historyReadTimings.nand, result.elapsedUs);
-			if (!result.success) {
-				++nandFailureCount;
-				Serial.printf("[history] nand_fail session=%p block=%u page=%u error=%u status=%02X elapsedUs=%lu\n",
-					this, readBlock, readPage, uint8_t(result.error), result.nandStatus,
-					(unsigned long)result.elapsedUs);
-			}
-			const bool validPage = result.success && isValidPage(buffers[bufferIndex]);
-			if (result.success && !validPage) ++invalidPageCount;
-			if (!validPage) {
-				// Un payload con ECC o CRC fallido ocupa su lugar con una pagina invalida.
-				// Asi el cliente conserva el archivo alineado y puede omitir solo ese hueco.
-				memset(buffers[bufferIndex], 0xFF, pageSize);
-			}
-			recordHistoryTiming(historyReadTimings.prepare, micros() - prepareStartedUs);
-			ready = true;
-			--remainingPhysicalPages;
-			if (remainingPhysicalPages && !advancePage()) {
-				stopReason = "partition_end";
-				break;
-			}
-		} else if (snapshotPending) {
-			memcpy(buffers[bufferIndex], snapshot, pageSize);
-			snapshotPending = false;
-			ready = true;
-		}
-		if (!ready) {
-			if (remainingPhysicalPages || snapshotPending) {
-				xQueueSend(freeQueue, &bufferIndex, 0);
-				continue;
-			}
-			producerFailed = true;
-			stopReason = "no_data_ready";
-			break;
-		}
-		producedBytes += pageSize;
-		while (active && xQueueSend(readyQueue, &bufferIndex, pdMS_TO_TICKS(250)) != pdPASS) {
-			if (millis() - lastConsumerMs > 5000U) {
-				stopReason = "consumer_idle_ready_queue";
-				producerFailed = true;
-				break;
-			}
-		}
-		const uint32_t pagesRead = totalPhysicalPages - remainingPhysicalPages;
-		if (readPhysicalPage && ready && pagesRead && pagesRead % 128U == 0) {
-			HistoryReadSessionMetrics metrics;
-			uint32_t currentWaitUs = 0;
-			portENTER_CRITICAL(&historyReadMetricsMux);
-			metrics = sessionMetrics;
-			if (waitingForBuffer) currentWaitUs = micros() - bufferWaitStartedUs;
-			portEXIT_CRITICAL(&historyReadMetricsMux);
-			Serial.printf("[history] progress session=%p pages=%lu/%lu bytes=%lu/%lu elapsedMs=%lu nandUs=%lu nandFail=%lu invalid=%lu emptyCalls=%lu emptyEpisodes=%lu waitCurrentUs=%lu waitLastUs=%lu waitMaxUs=%lu waitTotalUs=%llu readyQ=%u freeQ=%u heap=%u minHeap=%u stackFree=%u\n",
-				this, (unsigned long)pagesRead, (unsigned long)totalPhysicalPages,
-				(unsigned long)producedBytes, (unsigned long)totalBytes,
-				(unsigned long)(millis() - startedAtMs), (unsigned long)lastReadElapsedUs,
-				(unsigned long)nandFailureCount, (unsigned long)invalidPageCount,
-				(unsigned long)metrics.emptyBufferCalls, (unsigned long)metrics.emptyBufferEpisodes,
-				(unsigned long)currentWaitUs, (unsigned long)metrics.lastBufferWaitUs,
-				(unsigned long)metrics.maxBufferWaitUs, (unsigned long long)metrics.totalBufferWaitUs,
-				(unsigned)uxQueueMessagesWaiting(readyQueue), (unsigned)uxQueueMessagesWaiting(freeQueue),
-				ESP.getFreeHeap(), ESP.getMinFreeHeap(), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+	if (!taskRunning) return;
+	if (!active && readPending) {
+		if (readTicket.claim(readRequestId)) readPending = false;
+		else {
+			NandIoResult ignored{};
+			if (xQueueReceive(completionQueue, &ignored, 0) != pdPASS) return;
+			readPending = false;
 		}
 	}
-	if (producedBytes < totalBytes) {
+	if (!active) {
+		if (consumerCopying) return;
+		releaseBuffers();
+		releaseDataRead();
+		taskRunning = false;
+		Serial.printf("[history] producer_end session=%p reason=%s failed=%u pages=%lu/%lu bytes=%lu/%lu elapsedMs=%lu nandFail=%lu invalid=%lu heap=%u minHeap=%u\n",
+			this, stopReason, producerFailed ? 1U : 0U,
+			(unsigned long)(totalPhysicalPages - remainingPhysicalPages), (unsigned long)totalPhysicalPages,
+			(unsigned long)producedBytes, (unsigned long)totalBytes,
+			(unsigned long)(millis() - startedMs), (unsigned long)nandFailureCount,
+			(unsigned long)invalidPageCount, ESP.getFreeHeap(), ESP.getMinFreeHeap());
+		return;
+	}
+	if (uint32_t(millis() - lastConsumerMs) > 5000U) {
+		stopReason = "consumer_idle_timeout";
 		producerFailed = true;
-		if (!strcmp(stopReason, "complete")) stopReason = "incomplete";
+		active = false;
+		return;
 	}
-	HistoryReadSessionMetrics metrics;
-	uint32_t currentWaitUs = 0;
-	portENTER_CRITICAL(&historyReadMetricsMux);
-	metrics = sessionMetrics;
-	if (waitingForBuffer) currentWaitUs = micros() - bufferWaitStartedUs;
-	portEXIT_CRITICAL(&historyReadMetricsMux);
-	Serial.printf("[history] producer_end session=%p reason=%s failed=%u active=%u pages=%lu/%lu bytes=%lu/%lu elapsedMs=%lu nandFail=%lu invalid=%lu emptyCalls=%lu emptyEpisodes=%lu waitCurrentUs=%lu waitLastUs=%lu waitMaxUs=%lu waitTotalUs=%llu heap=%u minHeap=%u stackFree=%u\n",
-		this, stopReason, producerFailed ? 1U : 0U, active ? 1U : 0U,
-		(unsigned long)(totalPhysicalPages - remainingPhysicalPages), (unsigned long)totalPhysicalPages,
-		(unsigned long)producedBytes, (unsigned long)totalBytes,
-		(unsigned long)(millis() - startedAtMs), (unsigned long)nandFailureCount,
-		(unsigned long)invalidPageCount, (unsigned long)metrics.emptyBufferCalls,
-		(unsigned long)metrics.emptyBufferEpisodes, (unsigned long)currentWaitUs,
-		(unsigned long)metrics.lastBufferWaitUs, (unsigned long)metrics.maxBufferWaitUs,
-		(unsigned long long)metrics.totalBufferWaitUs, ESP.getFreeHeap(), ESP.getMinFreeHeap(),
-		(unsigned)uxTaskGetStackHighWaterMark(nullptr));
-	// El productor conserva las paginas hasta que HTTP copie el ultimo byte o se desconecte.
-	while (active) {
-		if (uint32_t(millis() - lastConsumerMs) > 5000U) active = false;
-		else ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+	if (producedBytes >= totalBytes) return;
+	if (!producerBufferReady) {
+		if (xQueueReceive(freeQueue, &producerBuffer, 0) != pdPASS) return;
+		producerBufferReady = true;
 	}
-	releaseBuffers();
-	taskHandle = nullptr;
+	if (readPending) {
+		NandIoResult result{};
+		if (xQueueReceive(completionQueue, &result, 0) != pdPASS) return;
+		readPending = false;
+		submitWaiting = false;
+		lastReadElapsedUs = result.elapsedUs;
+		recordHistoryTiming(historyReadTimings.nand, result.elapsedUs);
+		if (!result.success) {
+			++nandFailureCount;
+			Serial.printf("[history] nand_fail session=%p block=%u page=%u error=%u status=%02X elapsedUs=%lu\n",
+				this, readBlock, readPage, uint8_t(result.error), result.nandStatus, (unsigned long)result.elapsedUs);
+		}
+		const uint32_t prepareStartedUs = micros();
+		const bool validPage = result.success && isValidPage(buffers[producerBuffer]);
+		if (result.success && !validPage) ++invalidPageCount;
+		if (!validPage) memset(buffers[producerBuffer], 0xFF, pageSize);
+		recordHistoryTiming(historyReadTimings.prepare, micros() - prepareStartedUs);
+		--remainingPhysicalPages;
+		if (remainingPhysicalPages && !advancePage()) {
+			stopReason = "partition_end";
+			producerFailed = true;
+			active = false;
+			return;
+		}
+	} else if (remainingPhysicalPages) {
+		if (!submitWaiting) {
+			readBlock = nextBlock;
+			readPage = nextPage;
+			readRequestId = readTicket.arm();
+			submitStartedMs = millis();
+			submitWaiting = true;
+		}
+		if (source->submitReadPage(readBlock, readPage, 0, buffers[producerBuffer], pageSize,
+			StoragePriority::low, completionQueue, readRequestId, nullptr, &readTicket)) {
+			readPending = true;
+			return;
+		}
+		if (uint32_t(millis() - submitStartedMs) > 5000U) {
+			stopReason = "submit_timeout";
+			producerFailed = true;
+			active = false;
+		}
+		return;
+	} else if (snapshotPending) {
+		const uint32_t prepareStartedUs = micros();
+		memcpy(buffers[producerBuffer], activeSnapshot, pageSize);
+		snapshotPending = false;
+		releaseSnapshot();
+		recordHistoryTiming(historyReadTimings.prepare, micros() - prepareStartedUs);
+	} else {
+		stopReason = "no_data_ready";
+		producerFailed = true;
+		active = false;
+		return;
+	}
+	producedBytes += pageSize;
+	if (xQueueSend(readyQueue, &producerBuffer, 0) != pdPASS) {
+		stopReason = "ready_queue_full";
+		producerFailed = true;
+		active = false;
+		return;
+	}
+	producerBufferReady = false;
 }
 
 // Libera memoria temporal de una descarga que ya termino.
 void HistoryReadSession::releaseBuffers()
 {
 	for (uint8_t index = 0; index < bufferCount; ++index) {
+		untrackAllocation(buffers[index]);
 		delete[] buffers[index];
 		buffers[index] = nullptr;
 	}
-	delete[] snapshot;
-	snapshot = nullptr;
+	activeSnapshot = nullptr;
+	releaseSnapshot();
+}
+
+// Libera el plan cuya pagina activa ya se copio; owner es el contexto y release destruye su almacenamiento.
+void HistoryReadSession::releaseSnapshot()
+{
+	void* owner = snapshotOwner;
+	auto release = releaseSnapshotOwner;
+	snapshotOwner = nullptr;
+	releaseSnapshotOwner = nullptr;
+	activeSnapshot = nullptr;
+	if (owner && release) release(owner);
 }
 
 // Avanza una pagina dentro de la particion, con salto sobre bloques no utilizables.

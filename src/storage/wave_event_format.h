@@ -9,8 +9,14 @@ constexpr uint16_t pageBytes = 2048, pagePayloadBytes = 2016, packetBytes = 4096
 constexpr uint16_t samplesPerPage = 192, halfSliceBytes = 672;
 constexpr uint8_t dataPages = 31, version = 2, legacyVersion = 1, legacyDataPackets = 31;
 constexpr uint32_t sliceUs = 16000, pageUs = 24000, packetUs = 48000;
+constexpr uint32_t continuationMarginUs = 250000;
 constexpr float voltageScale = 0.25f, currentScale = 0.1f;
 enum : uint16_t { clipped = 1, acquisitionGap = 2, timingEstimated = 4, prehistoryMissing = 8 };
+
+// Decide si crossingUs esta dentro de la ventana pero sin suficiente tiempo antes de endUs.
+constexpr bool needsContinuation(uint64_t crossingUs, uint64_t endUs) {
+    return crossingUs < endUs && endUs - crossingUs < continuationMarginUs;
+}
 
 struct __attribute__((packed)) pageHeader {
     uint32_t magic, waveId;
@@ -84,7 +90,7 @@ inline bool validLegacyHeader(const packetHeader& packet) {
 // Valida commit, cierre de Wave; v2 usa una copia y v1 conserva el cierre duplicado.
 inline bool validCommit(const commitHeader& commit) {
     return commit.magic == commitMagic && commit.waveId &&
-        ((commit.formatVersion == version && commit.packetCount == dataPages) ||
+        ((commit.formatVersion == version && commit.packetCount > 0 && commit.packetCount <= dataPages) ||
          (commit.formatVersion == legacyVersion && commit.packetCount == legacyDataPackets)) &&
         commit.linkCount > 0 && commit.linkCount <= 4 && crc32(&commit, offsetof(commitHeader, crc)) == commit.crc;
 }

@@ -11,15 +11,19 @@
 #include "event_settings.h"
 // #include "ui/keyboard.h"
 #include "webserver.h"
+#include "web/wave_catalog_http.h"
 #include "AsyncMqttClient.h"
 #include "ui/lcd_ui.h"
 #include "ui/wifi_settings.h"
 #include "ui/boot_screen.h"
+#include "ui/nand_sector_test.h"
 #include "manager_api.h"
 #include "storage/winbond_spi_nand.h"
 #include "storage/shared_spi_bus.h"
 #include "storage/storage_manager.h"
 #include "storage/history_recorder.h"
+#include "storage/recording_pause.h"
+#include "storage/consumption_runtime.h"
 #include "diagnostic_logger.h"
 #include "rtc_clock.h"
 #include "memory_diagnostics.h"
@@ -108,7 +112,8 @@ void setup(void)
 	cpuUsageBegin();
 	const bool loggerReady = diagnosticLogger.begin();
 	if (!loggerReady) Serial.println("Diagnostic logger: sin memoria");
-	DIAG_INFO(DiagnosticModule::main, "Inicio, reset=%d, heap=%u", int(esp_reset_reason()), ESP.getFreeHeap());
+	DIAG_INFO(DiagnosticModule::main, "Inicio, reset=%d, heap=%u, sdk=%s", int(esp_reset_reason()),
+		ESP.getFreeHeap(), ESP.getSdkVersion());
 	Serial.printf("[boot] resetReason=%d heap=%u minHeap=%u\n", int(esp_reset_reason()),
 		ESP.getFreeHeap(), ESP.getMinFreeHeap());
 
@@ -116,11 +121,11 @@ void setup(void)
 	bootTimingStart(bootPhase::clock);
 	rtcClockBegin();
 	timeInitClock();
+	networkDiagnosticsBoot();
 	bootTimingEnd(bootPhase::clock);
 
 	// UtilsLoadDeafultSettings();
 	
-	DebugStart();
 
 	pinMode(pinRelay, OUTPUT);
 	pinMode(pinBuzzer, OUTPUT);
@@ -134,6 +139,7 @@ void setup(void)
 	digitalWrite(pinBuzzer, 0);
 	digitalWrite(pinRelay, 0);
 	bootTimingStart(bootPhase::settings);
+	loadRecordingPause();
 	eventSettingsBegin();
 	bootTimingEnd(bootPhase::settings);
 	bootTimingStart(bootPhase::meter);
@@ -229,6 +235,7 @@ void setup(void)
 	ui.begin();
 	ui.Add_UI(ui.getNewID(), "main", &Draw_Main);
 	ui.Add_UI(ui.getNewID(), "settings", &drawSettingsMenu);
+	ui.Add_UI(ui.getNewID(), "nandTest", &drawNandSectorTest);
 	ui.Add_UI(ui.getNewID(), "wifi", &drawWifiSettings);
 	ui.Add_UI(ui.getNewID(), "batt", &Draw_Batt);
 	ui.Add_UI(ui.getNewID(), "calibration", &Draw_Calibrate);
@@ -287,6 +294,7 @@ void loop(void)
 
 	// Keyboard.scan();
 	webServerCleanupClients();
+	waveCatalogExpire(uptimeMs);
 	recordLoopTime(loopSection::services, loopStartedUs);
 
 	uint32_t time;
@@ -304,7 +312,24 @@ void loop(void)
 	MeterLoop();
 	recordLoopTime(loopSection::meter, time);
 	time = micros();
-	if (storageManager.isReady()) historyRecorder.update(Meter);
+	if (storageManager.isReady() && !networkDiagnosticsPreparingRestart()) historyRecorder.update(Meter);
+	static uint32_t lastConsumptionCheck = 0;
+	if (!networkDiagnosticsPreparingRestart() && uint32_t(millis() - lastConsumptionCheck) >= 1000U) {
+		lastConsumptionCheck = millis();
+		const uint64_t clock = managerNowMs(), sample = MeterGetLastSampleTimestampMs();
+		if (clock && sample && sample <= clock && clock - sample < 5000U) {
+			const double counters[] = {Meter.phaseR.Watt_H, Meter.phaseS.Watt_H, Meter.phaseT.Watt_H,
+				Meter.energy.VAR_H, Meter.energy.VA_H};
+			ConsumptionFormat::Totals totals;
+			bool valid = true;
+			for (uint8_t i = 0; i < ConsumptionFormat::counterCount; ++i) {
+				const double value = counters[i];
+				if (!std::isfinite(value) || value < INT32_MIN || value > INT32_MAX) { valid = false; break; }
+				totals.device[i] = int32_t(value);
+			}
+			if (valid) consumptionPoll(storageManager, uint32_t(clock / 1000), totals);
+		}
+	}
 	recordLoopTime(loopSection::history, time);
 
 	time = micros();
@@ -531,33 +556,40 @@ bool Draw_Main(lcd_ui* ui, UI_Action action)
 }
 
 
-// Muestra el menú de batería y Wi-Fi; ui es la interfaz y action indica el ciclo de pantalla.
+// Muestra las pausas persistentes y los accesos locales; ui y action controlan la pantalla.
 bool drawSettingsMenu(lcd_ui* ui, UI_Action action)
 {
 	static int32_t selected = 0;
+	static bool saveFailed = false;
+	constexpr int32_t itemCount = 5;
 	UI_Window* win = ui->getWindow();
 	if (action == UI_Action::Init) {
 		win->setFullScreen();
 		win->setWindowMode(UI_Window_Mode::Normal);
 		win->Title = "Configuracion";
 		selected = 0;
+		saveFailed = false;
 	}
 	else if (action == UI_Action::Run) {
 		ui->lcd.setFont(Small5x7PLBold);
-		const char* items[] = { "Bateria", "Wi-Fi", "Volver" };
-		for (int32_t i = 0; i < 3; ++i) {
+		const bool paused = isRecordingPaused();
+		const char* items[] = { paused ? "Reanudar guardado" : "Pausar guardado", "Bateria", "Wi-Fi", "Prueba NAND", "Volver" };
+		for (int32_t i = 0; i < itemCount; ++i) {
 			char line[24];
 			snprintf(line, sizeof(line), "%c %s", i == selected ? '>' : ' ', items[i]);
-			ui->lcd.printStr(2, 5 + i * 12, line);
+			ui->lcd.printStr(2, 1 + i * 8, line);
 		}
+		if (saveFailed) ui->lcd.printStr(2, 41, "Error al guardar");
 
 		const Keys key = ui->GetKeys();
 		if (key == Keys::Esc) ui->Close(UI_DialogResult::Cancel);
-		else if (key == Keys::Up) selected = (selected + 2) % 3;
-		else if (key == Keys::Down) selected = (selected + 1) % 3;
+		else if (key == Keys::Up) selected = (selected + itemCount - 1) % itemCount;
+		else if (key == Keys::Down) selected = (selected + 1) % itemCount;
 		else if (key == Keys::Enter) {
-			if (selected == 0) ui->Show("batt");
-			else if (selected == 1) ui->Show("wifi");
+			if (selected == 0) saveFailed = !setRecordingPaused(!paused);
+			else if (selected == 1) ui->Show("batt");
+			else if (selected == 2) ui->Show("wifi");
+			else if (selected == 3) ui->Show("nandTest");
 			else ui->Close(UI_DialogResult::Cancel);
 		}
 	}

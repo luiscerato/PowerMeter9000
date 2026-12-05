@@ -3,6 +3,7 @@ $(document).ready(function () {
     setupNav();
     setupFooter();
     initMeterUI();
+    if (typeof initConsumptionUI === "function") initConsumptionUI();
     showAppPage(location.hash.slice(1));
 });
 
@@ -22,6 +23,11 @@ function setupNav() {
     $(".app-page-link").click(function (event) {
         event.preventDefault();
         showAppPage($(this).data("page"));
+    });
+    $(".homeAccess").on("click", function (event) {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        showAppPage(this.hash.slice(1));
     });
     $(window).on("hashchange popstate", () => showAppPage(location.hash.slice(1)));
 }
@@ -45,7 +51,7 @@ function resetPageScroll() {
 // pageId: id de la seccion a mostrar.
 function showAppPage(pageId) {
     if (typeof pauseHistoryCacheRequest === "function") pauseHistoryCacheRequest();
-    const titles = {home: "Resumen", allMeasures: "Mediciones", history: "Histórico", logs: "Logs", gridEvents: "Eventos", eventHistory: "Historial", scopePage: "Osciloscopio", qualityPage: "Calidad de energía", settings: "Configuración"};
+    const titles = {home: "Power Meter", allMeasures: "Mediciones", history: "Histórico", consumption: "Consumo", logs: "Logs", gridEvents: "Eventos", waveCatalog: "Oscilografías", eventHistory: "Historial", scopePage: "Osciloscopio", qualityPage: "Calidad de energía", settings: "Configuración"};
     if (!Object.prototype.hasOwnProperty.call(titles, pageId)) pageId = "home";
     const samePage = showAppPage.current === pageId;
     const initialPage = showAppPage.current == null;
@@ -53,6 +59,9 @@ function showAppPage(pageId) {
     if (pageId !== "history") {
         pageUrl.searchParams.delete("from");
         pageUrl.searchParams.delete("to");
+    }
+    if (pageId !== "gridEvents") {
+        pageUrl.searchParams.delete("event"); pageUrl.searchParams.delete("eventTime"); pageUrl.searchParams.delete("wave");
     }
     if (pageUrl.hash.slice(1) !== pageId || pageUrl.search !== location.search) {
         pageUrl.hash = pageId;
@@ -62,6 +71,7 @@ function showAppPage(pageId) {
     if (typeof setLogsViewerActive === "function") setLogsViewerActive(pageId === "logs");
     if (samePage) return;
     showAppPage.current = pageId;
+    setHomeUpdatesPage(pageId);
     const capturePage = pageId === "scopePage" || pageId === "qualityPage";
     $("#meterPage").toggleClass("d-none", capturePage);
     $("#scopePage").toggleClass("d-none", pageId !== "scopePage");
@@ -70,10 +80,14 @@ function showAppPage(pageId) {
     if (!capturePage) $("#" + pageId).addClass("active");
     if (typeof setEventHistoryActive === "function") setEventHistoryActive(pageId === "eventHistory");
     if (typeof setGridCaptureFiltersActive === "function") setGridCaptureFiltersActive(pageId === "gridEvents");
+    if (typeof setWaveCatalogActive === "function") setWaveCatalogActive(pageId === "waveCatalog");
+    if (typeof setConsumptionActive === "function") setConsumptionActive(pageId === "consumption");
+    if (typeof setHistoryViewerActive === "function") setHistoryViewerActive(pageId === "history");
     if (pageId !== "gridEvents" && typeof setGridEventExpanded === "function" && $('#gridEventWorkspace').hasClass('gridEventExpanded')) setGridEventExpanded(false);
     $(".app-page-link").removeClass("active").removeAttr("aria-current");
     $('.app-page-link[data-page="' + pageId + '"]').addClass("active").attr("aria-current", "page");
     $("#pageTitle").text(titles[pageId]);
+    $("#pageDeviceLabel").text(pageId === "home" ? "ADE9000" : "Power Meter ADE9000");
     $("#mobilePageTitle").text(pageId === 'gridEvents' ? titles[pageId] : '');
     $("#appRoot").toggleClass('mobileGridEvents', pageId === 'gridEvents');
     resetPageScroll();
@@ -85,9 +99,14 @@ function showAppPage(pageId) {
         initScopeUI();
     } else {
         if (typeof Scope != "undefined" && Scope.mode == "scope") Scope.stop();
-        if (pageId === "settings") loadSettings();
+        if (pageId === "settings") { updateRecordingPause(); loadSettings(); }
         if (pageId === "history") loadHistoryViewer();
-		if (pageId === "gridEvents") loadGridEventsViewer();
+        if (pageId === "gridEvents") {
+            const id = Number(pageUrl.searchParams.get("event")), stamp = Number(pageUrl.searchParams.get("eventTime"));
+            if (Number.isInteger(id) && id > 0 && Number.isFinite(stamp) && stamp > 0)
+                loadGridEvent({i:id, t:stamp, waveId:Number(pageUrl.searchParams.get("wave"))});
+            else loadGridEventsViewer();
+        }
     }
 }
 
@@ -108,19 +127,19 @@ function updateFooter(status) {
     if (status == "loading" || status == "fail") {
         $("#statusWifi").html("Conectado a " + spinner + " | señal: " + spinner);
         $("#statusIP").html("IP: " + spinner);
-        $("#statusHeap").html("Heap total: " + spinner + " libre: " + spinner);
+		$("#statusHeap").html("Heap: " + spinner + " libre: " + spinner + " mayor: " + spinner);
 		$("#statusNand").html("NAND: " + spinner);
     } else {
-        let icon = iconWifiFull;
-        if (status.rssi < -80) icon = iconWifi0;
-        else if (status.rssi < -65) icon = iconWifi1;
-        else if (status.rssi < -50) icon = iconWifi2;
+        const signalClass = status.rssi < -80 ? "wifiStatusWeak" : status.rssi < -65 ? "wifiStatusFair" : status.rssi < -50 ? "wifiStatusGood" : "wifiStatusStrong";
+        const icon = materialIconSvg(status.rssi < -80 ? "signal_wifi_0_bar" : "signal_wifi_4_bar", "wifiStatusIcon " + signalClass);
 
         $("#statusWifi").html("Conectado a " + status.ssid + " " + icon);
         $("#statusIP").text("IP: " + status.ip);
-        $("#statusHeap").text("Heap total: " + status.heap + " libre: " + status.free);
+		$("#statusHeap").text("Heap: " + status.heap + " libre: " + status.free + " mayor: " + (status.largest || 0));
 		const nand = status.nand || {}, read = Number(nand.readBytesPerSecond || 0), write = Number(nand.writeBytesPerSecond || 0);
-		$("#statusNand").text("NAND: ↓ " + formatNandRate(read) + " ↑ " + formatNandRate(write));
+		const versions = Number.isInteger(status.fastV4AtBoot) && Number.isInteger(status.fastV5AtBoot) ?
+			" · FAST al arranque: v4 " + status.fastV4AtBoot + " / v5 " + status.fastV5AtBoot : "";
+		$("#statusNand").text("NAND: ↓ " + formatNandRate(read) + " ↑ " + formatNandRate(write) + versions);
     }
 }
 
@@ -166,29 +185,29 @@ function showToast(title, content, options) {
 
     let header = $("<div></div>").addClass("toast-header");
 
-    let icon = iconMessage;
+    let icon = materialIconSvg("article", "toastIcon");
     if (options.type == "ok") {
         header.addClass("bg-success text-white");
         body.addClass("text-success");
-        icon = iconDone;
+        icon = materialIconSvg("check_circle", "toastIcon");
     } else if (options.type == "warning") {
         header.addClass("bg-warning text-white");
         body.addClass("text-warning");
-        icon = iconAlert;
+        icon = materialIconSvg("warning", "toastIcon");
     } else if (options.type == "error") {
         header.addClass("bg-danger text-white");
         body.addClass("text-danger");
-        icon = iconX;
+        icon = materialIconSvg("error", "toastIcon");
     } else if (options.type == "info") {
         header.addClass("bg-info text-white");
         body.addClass("text-info");
-        icon = iconInfo;
+        icon = materialIconSvg("info", "toastIcon");
     }
 
     header.append(icon);
     header.append('<strong class="ms-2 me-auto">' + title + "</strong>");
     header.append('<small class="text-body-secondary">' + new Date().toLocaleTimeString() + "</small>");
-    header.append('<button type="button" class="btn-close" data-bs-dismiss="toast" aria-label="Close"></button>');
+    header.append('<button type="button" class="btn-close" data-bs-dismiss="toast" aria-label="Cerrar">' + materialIconSvg("close", "controlIcon") + '</button>');
 
     let toast = $('<div class="toast" role="alert" aria-live="assertive" aria-atomic="true"></div>');
     toast.append(header);

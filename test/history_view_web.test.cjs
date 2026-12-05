@@ -14,7 +14,7 @@ async function run() {
         await page.route('http://history-view.test/**',route => route.fulfill({contentType:'text/html',body:'<meta name="viewport" content="width=device-width,initial-scale=1"><main>'+historyHtml+'<div id="appearance"></div></main>'}));
         await page.goto('http://history-view.test/');
         for (const file of ['lib/bootstrap.min.css','style.css']) await page.addStyleTag({path:'data/'+file});
-        for (const file of ['lib/jquery-3.6.4.min.js','lib/canvasjs.min.js','chart_tooltips.js','app_appearance.js','history_ui.js']) await page.addScriptTag({path:'data/'+file});
+        for (const file of ['lib/jquery-3.6.4.min.js','lib/canvasjs.min.js','chart_tooltips.js','material_icons.js','app_appearance.js','history_ui.js']) await page.addScriptTag({path:'data/'+file});
         await page.evaluate(() => {
             document.getElementById('appearance').innerHTML = createAppearanceSettingsHtml();
             initHistoryViewer(); initAppAppearance();

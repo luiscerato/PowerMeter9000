@@ -5,9 +5,9 @@ const {execFileSync} = require('node:child_process');
 const {codec} = require('./grid_fixture.cjs');
 const code = `
 #include "capture_policy.h"
-static_assert(eventPreHistoryComplete(113, 1130), "Previo completo");
-static_assert(eventPreHistoryComplete(112, 1117), "Jitter normal no genera aviso");
-static_assert(!eventPreHistoryComplete(111, 1130), "No oculta muestras realmente faltantes");
+static_assert(eventPreHistoryComplete(112, 1120), "Previo completo");
+static_assert(eventPreHistoryComplete(111, 1107), "Jitter normal no genera aviso");
+static_assert(!eventPreHistoryComplete(110, 1120), "No oculta muestras realmente faltantes");
 static_assert(!eventPreHistoryComplete(112, 1000), "No oculta cobertura corta");
 static_assert(!eventPreHistoryComplete(0, 0), "Arranque sin historial");
 `;

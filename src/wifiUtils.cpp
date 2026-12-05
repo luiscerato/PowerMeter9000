@@ -1,14 +1,19 @@
 #include "wifiUtils.h"
 #include <time.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <Preferences.h>
 #include "AsyncMqttClient.h"
+#include "network_diagnostics.h"
 #include "ST7920_SPI.h"
 #include "manager_api.h"
 #include "rtc_clock.h"
 #include "memory_diagnostics.h"
 #include "diagnostic_logger.h"
 #include "storage/wave_event_store.h"
+#include <esp_heap_caps.h>
+#include <esp_system.h>
+#include <mbedtls/md.h>
 #include <new>
 #include <atomic>
 
@@ -17,13 +22,18 @@ const char* settingsName = "wifi-stuff";
 static Wifi_Mode configuredWifiMode = Wifi_Mode::Off;
 static bool recoveryAp = false, stationHasSsid = false, apAttempted = false;
 static uint32_t lastStationOnlineMs = 0, stationOnlineSinceMs = 0;
+static WiFiUDP rescueUdp;
+static bool rescueUdpStarted = false;
+static uint32_t rescueUdpRetryMs = 0, rescueRestartAtMs = 0;
+static uint32_t rescueNonce = 0, rescueNonceAtMs = 0;
+static uint8_t rescueAuthMode = 0;
+static constexpr uint16_t rescueUdpPort = 4210;
 static portMUX_TYPE networkMutex = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t pendingNetworkServices = 0;
 static bool networkNvsLocked = false;
 static uint32_t networkApplyAfterMs = 0;
 static std::atomic<uint8_t> networkState{0};
 static std::atomic<bool> timeConnectionPending{false};
-static std::atomic<bool> debugConnectionPending{false};
 struct disconnectLogWindow { uint32_t lastLogMs = 0; uint16_t suppressed = 0; bool hasLogged = false; };
 static disconnectLogWindow wifiDisconnectLog, mqttDisconnectLog;
 
@@ -165,23 +175,19 @@ static bool configureStationIp(Preferences& options)
 
 AsyncMqttClient mqtt;
 
-RemoteDebug Debug;
-
 timezone localTimeZone = { 0, -180 };
 const char* hostName = "PowerMeter9000";
 
 bool usingOTA = false;
-bool usingDebug = false;
 bool usingTimeServer = false;
 bool usingMQTT = false;
 
-/*
-	Chequea que exista la configuración de WifiUtils
-	Se debe llamar al principio del programa, después de haber llamado a DebugStart
-*/
+// Indica si el cliente MQTT fue habilitado al arrancar; sin parametros.
+bool mqttServiceEnabled() { return usingMQTT; }
+
+// Comprueba que exista la configuración de WifiUtils; no recibe parámetros.
 void UtilsInitSettings()
 {
-	Debug.setSerialEnabled(true);
 	debugI("Iniciando '%s' settings...", settingsName);
 	if (Settings.begin(settingsName, false) == false) {
 		debugE("Fallo al cargar 'wifi-stuff' desde Preferences");
@@ -200,18 +206,115 @@ void UtilsInitSettings()
 	Settings.end();
 }
 
-// Inicia RemoteDebug leyendo sus ajustes solo cuando se establece una conexion; sin parametros.
-static void startRemoteDebug();
+// Atiende estado y reinicio autenticado por UDP; sin parametros.
+static void pollUdpRescue()
+{
+	if (!rescueUdpStarted && WiFi.getMode() != WIFI_MODE_NULL &&
+		(!rescueUdpRetryMs || uint32_t(millis() - rescueUdpRetryMs) >= 5000U)) {
+		rescueUdpRetryMs = millis();
+		rescueUdpStarted = rescueUdp.begin(rescueUdpPort) == 1;
+	}
+	if (WiFi.getMode() == WIFI_MODE_NULL && rescueUdpStarted) {
+		rescueUdp.stop();
+		rescueUdpStarted = false;
+	}
+	if (!rescueUdpStarted) return;
+
+	const int packetSize = rescueUdp.parsePacket();
+	if (packetSize > 0) {
+		char command[96], response[160];
+		int count = rescueUdp.read(reinterpret_cast<uint8_t*>(command), sizeof(command) - 1);
+		while (rescueUdp.available()) rescueUdp.read();
+		if (count < 0 || packetSize >= int(sizeof(command))) return;
+		command[count] = '\0';
+		while (count > 0 && (command[count - 1] == '\r' || command[count - 1] == '\n')) command[--count] = '\0';
+
+		if (strcmp(command, "status") == 0) {
+			const bool station = WiFi.isConnected();
+			const IPAddress ip = station ? WiFi.localIP() : WiFi.softAPIP();
+			char rescueKey[65] = {};
+			networkSettingsGuard guard;
+			Preferences options;
+			if (guard.locked && options.begin(settingsName, true)) {
+				rescueAuthMode = options.getString("udp-key", rescueKey, sizeof(rescueKey)) > 1 ? 3 :
+					(options.getString("ota-pass", rescueKey, sizeof(rescueKey)) > 1 ? 1 :
+					(options.getString("sta-pass", rescueKey, sizeof(rescueKey)) > 1 ? 2 : 0));
+				options.end();
+			} else rescueAuthMode = 0;
+			memset(rescueKey, 0, sizeof(rescueKey));
+			rescueNonce = esp_random();
+			if (!rescueNonce) rescueNonce = 1;
+			rescueNonceAtMs = millis();
+			snprintf(response, sizeof(response), "up=%lu wifi=%u ip=%u.%u.%u.%u rssi=%d mqtt=%u heap=%u largest=%u auth=%s nonce=%08lx",
+				static_cast<unsigned long>(millis()), unsigned(station), ip[0], ip[1], ip[2], ip[3],
+				station ? WiFi.RSSI() : 0, unsigned(mqtt.connected()),
+				unsigned(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
+				unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
+				rescueAuthMode == 3 ? "udp" : rescueAuthMode == 1 ? "ota" : rescueAuthMode == 2 ? "wifi" : "off",
+				static_cast<unsigned long>(rescueNonce));
+		}
+		else if (strncmp(command, "restart ", 8) == 0) {
+			const char* args = command + 8;
+			bool valid = strlen(args) == 25 && args[8] == ' ' && rescueNonce &&
+				uint32_t(millis() - rescueNonceAtMs) <= 15000U;
+			for (uint8_t i = 0; valid && i < 25; ++i)
+				if (i != 8 && !isxdigit(static_cast<unsigned char>(args[i]))) valid = false;
+
+			char otaPassword[65] = {}, message[32], expected[17];
+			uint8_t digest[32];
+			networkSettingsGuard guard;
+			Preferences options;
+			const bool opened = valid && guard.locked && options.begin(settingsName, true);
+			const bool passwordLoaded = opened && (rescueAuthMode == 3 ?
+				options.getString("udp-key", otaPassword, sizeof(otaPassword)) > 1 : rescueAuthMode == 1 ?
+				options.getString("ota-pass", otaPassword, sizeof(otaPassword)) > 1 : rescueAuthMode == 2 &&
+				options.getString("sta-pass", otaPassword, sizeof(otaPassword)) > 1);
+			if (opened) options.end();
+			const uint32_t suppliedNonce = valid ? strtoul(args, nullptr, 16) : 0;
+			const mbedtls_md_info_t* sha256 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+			snprintf(message, sizeof(message), "pm9000-restart:%08lx", static_cast<unsigned long>(suppliedNonce));
+			valid = valid && suppliedNonce == rescueNonce && passwordLoaded && sha256 &&
+				mbedtls_md_hmac(sha256, reinterpret_cast<const uint8_t*>(otaPassword), strlen(otaPassword),
+					reinterpret_cast<const uint8_t*>(message), strlen(message), digest) == 0;
+			static const char hex[] = "0123456789abcdef";
+			if (valid) {
+				for (uint8_t i = 0; i < 8; ++i) {
+					expected[i * 2] = hex[digest[i] >> 4];
+					expected[i * 2 + 1] = hex[digest[i] & 0x0f];
+				}
+				expected[16] = '\0';
+				uint8_t mismatch = 0;
+				for (uint8_t i = 0; i < 16; ++i) mismatch |= uint8_t(tolower(static_cast<unsigned char>(args[9 + i])) ^ expected[i]);
+				valid = mismatch == 0;
+			}
+			rescueNonce = 0;
+			rescueAuthMode = 0;
+			memset(otaPassword, 0, sizeof(otaPassword));
+			if (valid) {
+				snprintf(response, sizeof(response), "restarting");
+				rescueRestartAtMs = millis() + 300U;
+			}
+			else snprintf(response, sizeof(response), "error=unauthorized");
+		}
+		else return;
+
+		rescueUdp.beginPacket(rescueUdp.remoteIP(), rescueUdp.remotePort());
+		rescueUdp.write(reinterpret_cast<const uint8_t*>(response), strlen(response));
+		rescueUdp.endPacket();
+	}
+
+	if (rescueRestartAtMs && int32_t(millis() - rescueRestartAtMs) >= 0) ESP.restart();
+}
 
 void UtilsLoop()
 {
 	static uint32_t timerWifi, timerMQTT;
+	pollUdpRescue();
 	pollNetworkConfig();
 	if (timeConnectionPending.load()) {
 		networkSettingsGuard guard;
 		if (guard.locked && timeConnectionPending.exchange(false)) TimeSetServer();
 	}
-	if (debugConnectionPending.exchange(false)) startRemoteDebug();
 	pollWifiRecovery();
 
 	if (WiFi.isConnected()) {
@@ -236,7 +339,6 @@ void UtilsLoop()
 		timerMQTT = millis();
 	}
 
-	if (usingDebug)Debug.handle();
 	if (usingOTA && memoryHasRoom(2048, 16 * 1024)) {
 		try {
 			ArduinoOTA.handle();
@@ -244,34 +346,6 @@ void UtilsLoop()
 			memoryReportState("OTA allocation rejected", 1460);
 		}
 	}
-}
-
-void DebugStart()
-{
-	//Solo hacer esta pre-configuración del puerto serie para poder iniciar la escritura por el puerto serie usando las macros de debug
-	Debug.setSerialEnabled(true);
-	debugI("Iniciando servicio RemoteDebug...");
-
-	/*
-		Para iniciar RemoteDebugger primero debemos estar conectados al Wifi
-		Agregar una función al evento wifi para que lo inicialice una vez conectado
-	*/
-	WiFi.onEvent([](arduino_event_t* event) { debugConnectionPending = true; }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
-}
-
-// Lee nombre y clave al conectar, los entrega a RemoteDebug y libera los temporales; sin parametros.
-static void startRemoteDebug() {
-	networkSettingsGuard guard;
-	if (!guard.locked) { debugConnectionPending = true; return; }
-	Preferences options;
-	if (!options.begin(settingsName, true)) return;
-	usingDebug = options.getBool("debug-enabled", true);
-	if (usingDebug) {
-		Debug.begin(options.getString("debug-name", hostName));
-		Debug.setPassword(options.getString("debug-pass", ""));
-		Debug.showProfiler(true); Debug.showColors(true);
-	}
-	options.end();
 }
 
 void MQTTStart()
@@ -507,6 +581,7 @@ void OTAStart()
 			ArduinoOTA.setPassword(pass.c_str());
 
 		ArduinoOTA.onStart([]() {
+			networkDiagnosticsSetOtaActive(true);
 			lcd.setGfxMode(false);
 			lcd.printTxt(LCD_LINE0, " Actualizacion  ");
 
@@ -550,6 +625,7 @@ void OTAStart()
 			}});
 
 		ArduinoOTA.onError([](ota_error_t error) {
+			networkDiagnosticsSetOtaActive(false);
 			char OTA_ErrorMsg[32];
 			if (error == OTA_AUTH_ERROR)
 				strcpy(OTA_ErrorMsg, "Error de autenticacion");
@@ -715,11 +791,6 @@ bool UtilsLoadDeafultSettings()
 	//NTP servers
 	Settings.putString("time-server", "ar.pool.ntp.org");
 	Settings.putBool("time-sync", true);
-
-	//Remote debugger
-	Settings.putBool("debug-enabled", true);
-	Settings.putString("debug-name", hostName);
-	Settings.putString("debug-pass", "");
 
 	//MQTT
 	Settings.putBool("mqtt-enabled", true);

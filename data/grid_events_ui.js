@@ -34,6 +34,7 @@ function initGridEventsViewer() {
     $("#gridEventWaveDetails").on("toggle", function () { if (this.open) loadGridWaves(); });
     $("#gridWaveRefresh").on("click", loadGridWaves);
     $("#gridWaveSelect").on("click", "button", function () { selectGridWave(Number(this.dataset.waveId)); });
+    initGridEventDebugViewer();
 }
 
 // Adapta paneles y controles al ancho de pantalla; no recibe parametros.
@@ -61,12 +62,13 @@ function initGridEventsLayout() {
         const className = left ? 'capturesCollapsed' : 'detailsCollapsed', button = divider.querySelector('button');
         button.addEventListener('click', () => {
             const collapsed = container.classList.toggle(className);
-            button.textContent = left ? (collapsed ? '›' : '‹') : (collapsed ? '‹' : '›');
+            const icon = left ? (collapsed ? 'chevron_right' : 'chevron_left') : (collapsed ? 'chevron_left' : 'chevron_right');
+            button.innerHTML = materialIconSvg(icon, 'controlIcon');
             const label = (collapsed ? 'Mostrar ' : 'Ocultar ') + (left ? 'capturas' : 'detalles');
             button.setAttribute('aria-label', label); button.title = label;
         });
         divider.addEventListener('pointerdown', event => {
-            if (event.target === button || container.classList.contains(className)) return;
+            if (button.contains(event.target) || container.classList.contains(className)) return;
             const startX = event.clientX, startWidth = panel.getBoundingClientRect().width;
             divider.setPointerCapture(event.pointerId);
             // Ajusta el panel segun el desplazamiento horizontal del puntero; move es el evento activo.
@@ -102,30 +104,29 @@ function saveGridCaptureView() {
 async function loadGridEventsViewer() {
     if (gridEventsViewer.loading) return;
     ++gridCaptureFilters.run; gridCaptureFilters.controller?.abort(); clearTimeout(gridCaptureFilters.timer);
+    const controller = new AbortController(), {signal} = controller;
+    gridEventsViewer.listController = controller;
     gridEventsViewer.loading = true; setGridEventsStatus("Consultando eventos guardados...");
     try {
-        const scope = await refreshCaptureCacheScope(new AbortController().signal);
+        const scope = await refreshCaptureCacheScope(signal);
         const identity = scope ? scope.deviceId + ":" + scope.fastEpoch : null;
         if (identity !== gridEventsViewer.cacheIdentity) { gridEventsViewer.cache.clear(); gridCaptureFilters.records.clear(); }
         gridEventsViewer.cacheIdentity = identity;
         gridEventsViewer.cacheScope = scope;
-        const infoResponse = await fetch(board.IP + "/grid-events", {cache: "no-store"});
-        if (!infoResponse.ok) throw new Error("No se pudo leer el registro de eventos.");
-        const info = await infoResponse.json();
+        const info = await readFastListJson("/grid-events", signal);
         if (!info.eventCount) { gridEventsViewer.events = []; renderGridEventsList(); return setGridEventsStatus("No hay eventos persistidos todavía."); }
         gridEventsViewer.events = []; let to = info.newestId;
         while (to >= info.oldestId) {
-            const from = Math.max(info.oldestId, to - 49), listResponse = await fetch(board.IP + "/grid-events/list?from=" + from + "&to=" + to, {cache: "no-store"});
-            if (!listResponse.ok) throw new Error("No se pudo leer el listado de eventos.");
-            const list = await listResponse.json();
+            const from = Math.max(info.oldestId, to - 49);
+            const list = await readFastListJson("/grid-events/list?from=" + from + "&to=" + to, signal);
             gridEventsViewer.events.push(...(list.events || [])); renderGridEventsList();
             setGridEventsStatus("Cargando " + gridEventsViewer.events.length + " de " + info.eventCount + " eventos...");
             to = from - 1; await new Promise((resolve) => setTimeout(resolve, 20));
         }
         await applyGridCaptureFilters();
         setGridEventsStatus(gridEventsViewer.events.length + " eventos cargados; " + formatGridBytes(info.partitionBytes || 0) + " disponibles.");
-    } catch (error) { gridEventsViewer.events = []; renderGridEventsList(); setGridEventsStatus(error.message || "No se pudo cargar el registro.", true); }
-    finally { gridEventsViewer.loading = false; renderGridEventsList(); $('#gridEventsStatus').toggleClass('d-none', !$('#gridEventsStatus').hasClass('text-danger')); }
+    } catch (error) { if (!signal.aborted) { gridEventsViewer.events = []; renderGridEventsList(); setGridEventsStatus(error.message || "No se pudo cargar el registro.", true); } }
+    finally { gridEventsViewer.listController = null; gridEventsViewer.loading = false; renderGridEventsList(); $('#gridEventsStatus').toggleClass('d-none', !$('#gridEventsStatus').hasClass('text-danger')); }
 }
 
 // Renderiza las capturas Grid recientes; sin parámetros.
@@ -143,8 +144,12 @@ function renderGridEventsList() {
                 .map(type => gridSubjectName(record.states.subject) + ' · ' + gridCaptureTypeNames[type])) : [];
         const descriptions = [...new Set(matches)];
         const details = descriptions.length ? descriptions.slice(0, 3).join('; ') + (descriptions.length > 3 ? ' · +' + (descriptions.length - 3) : '') : cached ? gridEventRecords(cached).length + " registros · " + buildGridOverview(cached).map(group => group.name).join(", ") : "Disparador: " + gridRecordSubject(event.y, event.c ? 4 : event.k) + " · " + description;
-        list.append($("<button></button>").addClass("list-group-item list-group-item-action py-2").toggleClass("active", gridEventsViewer.selectedId === event.i).attr({type: "button", "aria-current": gridEventsViewer.selectedId === event.i ? "true" : "false"})
-            .append($('<strong>').text(details), $('<div>').addClass('d-flex justify-content-between gap-1 small text-muted').append($('<span>').text('#' + event.i), $('<span>').text(when))).on("click", () => loadGridEvent(event)));
+        const row = $("<div></div>").addClass("gridCaptureRow list-group-item p-0 d-flex align-items-stretch");
+        const select = $("<button></button>").addClass("gridCaptureSelect list-group-item list-group-item-action py-2 flex-grow-1 border-0 text-start").toggleClass("active", gridEventsViewer.selectedId === event.i).attr({type: "button", "aria-current": gridEventsViewer.selectedId === event.i ? "true" : "false"})
+            .append($('<strong>').text(details), $('<div>').addClass('gridEventListMeta d-flex justify-content-between gap-1 small').append($('<span>').text('#' + event.i), $('<span>').text(when))).on("click", () => loadGridEvent(event));
+        row.append(select);
+        if (gridEventDebugEnabled) row.append($('<button type="button" class="btn btn-outline-secondary btn-sm gridCaptureInspectButton" title="Ver valores almacenados" aria-label="Ver datos de la captura">Datos</button>').on("click", clickEvent => { clickEvent.stopPropagation(); openGridEventInspector(event); }));
+        list.append(row);
     });
 }
 
@@ -169,6 +174,7 @@ async function loadGridEvent(event) {
         }
         gridEventsViewer.selectedId = event.i;
         resetGridWaves(decoded, scope);
+        if (event.waveId) gridWaveViewer.requestedId = event.waveId;
         renderGridEvent(decoded); renderGridEventsList(); setGridEventsStatus("Captura #" + event.i + " cargada.");
         if ($("#gridEventWaveDetails").prop("open")) loadGridWaves();
     } catch (error) { if (request === gridEventsViewer.request) setGridEventsStatus(error.message || "No se pudo cargar la captura.", true); }
@@ -223,7 +229,8 @@ function decodeGridEvent(buffer) {
     if (bytes.length < 2048) throw new Error("La descarga no contiene la cabecera completa.");
     const root = new DataView(bytes.buffer, bytes.byteOffset, 2048);
     const format = root.getUint8(0);
-    if (format !== 4) throw new Error("Formato de evento no reconocido; no se admiten capturas anteriores.");
+    if (format !== 4 && format !== 5) throw new Error("Formato de evento no reconocido.");
+    const refBytes = format === 5 ? 20 : 0;
     const timeStatus = root.getUint8(13);
     const hasNeutral = true, sampleBytes = 16;
     if (!(timeStatus & 32)) throw new Error("Empaquetado FAST no válido.");
@@ -233,7 +240,7 @@ function decodeGridEvent(buffer) {
     event.hasNeutral = hasNeutral;
     event.snapshot = null;
     event.settings = null;
-    if (rootSamples > 113 || pageCount < 3 || pageCount > 5 || bytes.length < pageCount * 2048) throw new Error("Cabecera de evento inválida.");
+    if (rootSamples > (format === 5 ? 112 : 113) || pageCount < 3 || pageCount > 5 || bytes.length < pageCount * 2048) throw new Error("Cabecera de evento inválida.");
     if (gridCrc16(bytes, 0, 28) !== root.getUint16(28, true)) throw new Error("El CRC de la cabecera del evento no es válido.");
     let lastSampleTimestamp = null, sampleRelativeMs = event.firstOffset;
     // Agrega count muestras de view desde offset y conserva sus deltas temporales.
@@ -250,27 +257,43 @@ function decodeGridEvent(buffer) {
             event.samples.push(sample);
         }
     };
-    const rootCrcOffset = 234 + rootSamples * sampleBytes;
+    event.waveRefs = [];
+    const rootCrcOffset = 234 + rootSamples * sampleBytes + refBytes;
     if (gridCrc16(bytes, 30, rootCrcOffset - 30) === root.getUint16(rootCrcOffset, true)) {
         event.snapshot = decodeGridSnapshot(root);
         event.settings = decodeGridSettings(root);
         appendSamples(root, 234, rootSamples);
+        if (refBytes) readFastWaveRefs(root, rootCrcOffset - refBytes, event.waveRefs);
     }
     else { event.partial = true; event.invalidPages = 1; sampleRelativeMs += rootSamples * 10; }
     for (let pageIndex = 1; pageIndex < pageCount && pageIndex * 2048 < bytes.length; ++pageIndex) {
         const pageOffset = pageIndex * 2048, pageBytes = bytes.subarray(pageOffset, pageOffset + 2048);
-        const page = new DataView(bytes.buffer, bytes.byteOffset + pageOffset, 2048), recordFlags = page.getUint8(7), transitions = recordFlags & 127, samples = page.getUint8(6);
-        const usedBytes = 154 + samples * sampleBytes;
-        if (page.getUint32(0, true) !== event.id || page.getUint8(4) !== pageIndex || page.getUint8(5) !== pageCount || transitions > 12 || samples > 118 ||
+        const page = new DataView(bytes.buffer, bytes.byteOffset + pageOffset, 2048), recordFlags = page.getUint8(7), transitions = recordFlags & (format === 5 ? 63 : 127), samples = page.getUint8(6);
+        const usedBytes = 154 + samples * sampleBytes + refBytes;
+        if (page.getUint32(0, true) !== event.id || page.getUint8(4) !== pageIndex || page.getUint8(5) !== pageCount || transitions > 12 || samples > (format === 5 ? 117 : 118) ||
             gridCrc16(bytes, pageOffset, usedBytes, pageOffset + 8) !== page.getUint16(8, true)) {
             event.partial = true; event.invalidPages = (event.invalidPages || 0) + 1; continue;
         }
         if (recordFlags & 128) event.timeStatus |= 64;
+        if (format === 5 && recordFlags & 64) event.lateWaveLookup = true;
         for (let index = 0; index < transitions; ++index) event.transitions.push(decodeGridTransition(page, 10 + index * 12, format));
         appendSamples(page, 154, samples);
+        if (refBytes) readFastWaveRefs(page, usedBytes - refBytes, event.waveRefs);
     }
     event.transitions.sort((a, b) => a.offsetMs - b.offsetMs);
+    event.waveRefs.sort((a, b) => a.offsetUs - b.offsetUs);
     return event;
+}
+
+// Agrega a refs los enlaces v5 de view, a partir de at y luego de validar el CRC.
+function readFastWaveRefs(view, at, refs) {
+    const epoch = view.getBigUint64(at, true).toString(16).padStart(16, "0");
+    if (epoch === "0000000000000000") return;
+    for (let offset = at + 8; offset < at + 20; offset += 6) {
+        const id = view.getUint32(offset, true), timing = view.getUint16(offset + 4, true);
+        if (id && !refs.some(ref => ref.id === id && ref.epoch === epoch))
+            refs.push({id, epoch, offsetUs: ((timing & 0x7fff) - 2048) * 250, continuation: !!(timing & 0x8000)});
+    }
 }
 
 // Lee los 48 bytes de ajustes; view contiene la pagina raiz del unico formato vigente.
@@ -445,6 +468,8 @@ function renderGridEvent(event) {
     const partial = event.partial ? " Captura incompleta: " + event.invalidPages + " página(s) con CRC o cabecera inválidos." : "";
     const timing = event.timingEstimated ? " La escala temporal incluye intervalos estimados." : "";
     const description = event.states.isPoint ? gridPointName(event.states.pointType) + ". Duración observada: " + formatGridDuration(event.previousDurationMs) + (event.states.limited ? " (captura limitada)." : ".") : previous + " → " + current + ". " + duration + "." + (event.states.isCurrent ? voltage.replace(" V.", " A.") : voltage);
+    const kind = event.startup ? "Arranque" : event.states.isPoint ? gridPointName(event.states.pointType) : current;
+    $("#gridEventHeading").text("#" + event.id + " · " + subject + " · " + kind + " · " + when).removeClass("d-none");
     const dropped = event.timeStatus & 64 ? " Se agotó el espacio de marcas: faltan entradas." : "";
     const synthetic = (event.timeStatus & 128 ? " Prueba artificial." : "") + (gridPreHistoryMissing(event) ? " Historial FAST anterior al disparo insuficiente." : "");
     const displaySamples = gridFastDisplaySamples(event), first = displaySamples[0], last = displaySamples[displaySamples.length - 1];
@@ -608,7 +633,7 @@ function createGridChart(elementId, voltageSeries, currentSeries, samples) {
     // Convierte series y unidad a opciones CanvasJS conservando el eje y la unidad correspondientes.
     const mobileView = window.matchMedia("(max-width: 767.98px)").matches;
     const makeSeries = (series, unit) => series.map(([name, key, color]) => ({type: "line", name: (unit === "A" ? "I " : "V ") + name, signalUnit: unit, axisYType: unit === "A" ? "secondary" : "primary", appPhase:key === 'inn' ? 'N' : key.slice(1).toUpperCase(), appVariant:unit === 'A' ? .22 : 0,
-        showInLegend: true, markerSize: 0, color: typeof appPhaseColor === 'function' ? appPhaseColor(key === 'inn' ? 'N' : key.slice(1),unit === 'A' ? .22 : 0) : color, connectNullData: false, dataPoints: samples.map((sample) => ({x: sample.relativeMs, y: sample[key] ?? null}))}));
+        showInLegend: true, markerSize: 0, lineDashType: unit === "A" ? "dash" : "solid", color: typeof appPhaseColor === 'function' ? appPhaseColor(key === 'inn' ? 'N' : key.slice(1),unit === 'A' ? .22 : 0) : color, connectNullData: false, dataPoints: samples.map((sample) => ({x: sample.relativeMs, y: sample[key] ?? null}))}));
     const data = [...makeSeries(voltageSeries, "V"), ...makeSeries(currentSeries, "A")];
     let chart;
     chart = new CanvasJS.Chart(elementId, {animationEnabled: false, zoomEnabled: true,
@@ -895,7 +920,7 @@ function updateGridCaptureFilters() {
 
 // Crea filtros compactos con los periodos del Historico; sin parametros.
 function initGridCaptureFilters() {
-    $('#gridCapturePreset').append('<option value="all">Todo el registro</option><option value="">Personalizado</option>', $('#historyPreset').children().clone()).val('all');
+    $('#gridCapturePreset').append('<option value="all">Todo</option><option value="">Personalizado</option>', $('#historyPreset').children().clone()).val('all');
     for (const [group, labels, selected] of [['Types',gridCaptureTypeNames,gridCaptureFilters.types], ['Phases',{'4':'Red','0':'R','1':'S','2':'T','3':'N'},gridCaptureFilters.phases]]) {
         for (const [key,label] of [['all','Todas'], ...Object.entries(labels)])
             $('<button type="button" class="btn btn-outline-secondary">').text(label).attr({'data-capture-key':key, 'aria-pressed':'true'})
@@ -943,7 +968,40 @@ function initGridCaptureFilters() {
 // Cancela el analisis al salir de Eventos; active indica si la vista esta visible.
 function setGridCaptureFiltersActive(active) {
     gridCaptureFilters.active = active;
-    if (!active) { ++gridCaptureFilters.run; clearTimeout(gridCaptureFilters.timer); gridCaptureFilters.controller?.abort(); }
+    if (!active) {
+        ++gridCaptureFilters.run;
+        clearTimeout(gridCaptureFilters.timer);
+        gridCaptureFilters.controller?.abort();
+        gridEventsViewer.listController?.abort();
+        gridEventsViewer.controller?.abort();
+    }
 }
 
 if (typeof module !== 'undefined') module.exports = {gridCaptureRecordTypes, gridCaptureMatches};
+// Consulta el listado FAST; path identifica el pedido y signal cancela la espera.
+async function fetchFastList(path, signal) {
+    for (;;) {
+        signal?.throwIfAborted();
+        const response = await (typeof fetchDeviceData === "function" ? fetchDeviceData : fetch)(board.IP + path, {cache: "no-store", signal});
+        if (response.status !== 202) return response;
+        await response.text();
+        await new Promise((resolve, reject) => {
+            const cancel = () => { clearTimeout(timer); reject(signal.reason || new DOMException("Cancelado", "AbortError")); };
+            const timer = setTimeout(() => { signal?.removeEventListener("abort", cancel); resolve(); }, 250);
+            signal?.addEventListener("abort", cancel, {once: true});
+        });
+    }
+}
+
+// Lee el JSON de path sin soltar el turno antes de consumir el cuerpo; signal cancela la consulta.
+async function readFastListJson(path, signal) {
+    const read = async () => {
+        const response = await fetchFastList(path, signal);
+        if (!response.ok) throw new Error(response.headers.get("Retry-After") ?
+            "Medidor ocupado con otra descarga. Volvé a intentar." : "No se pudo leer el registro de eventos.");
+        return response.json();
+    };
+    if (path === "/grid-events") return read();
+    if (typeof pauseHistoryCacheRequest === "function") pauseHistoryCacheRequest();
+    return typeof queueDeviceRead === "function" ? queueDeviceRead(signal, read) : read();
+}

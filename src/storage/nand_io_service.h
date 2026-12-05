@@ -5,12 +5,14 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 #include "winbond_spi_nand.h"
+#include "nand_read_ticket.h"
 
 enum class NandOperation : uint8_t {
 	readPage,
 	programPage,
 	eraseBlock,
-	readBadBlockMarker
+	readBadBlockMarker,
+	programSector
 };
 
 enum class StoragePriority : uint8_t {
@@ -43,6 +45,7 @@ struct NandIoRequest {
 	QueueHandle_t completionQueue = nullptr;
 	void* context = nullptr;
 	NandPartition* partition = nullptr;
+	nandReadTicket* readTicket = nullptr;
 };
 
 struct NandIoResult {
@@ -54,6 +57,16 @@ struct NandIoResult {
 	size_t transferredBytes = 0;
 	uint32_t elapsedUs = 0;
 };
+
+// Espera el resultado privado de id; shouldCancel indica que el lector ya no necesita la pagina.
+template <typename Cancel>
+bool waitStreamRead(nandReadTicket& ticket, uint32_t id, QueueHandle_t queue, NandIoResult& result, Cancel shouldCancel)
+{
+	for (;;) {
+		if (shouldCancel() && ticket.claim(id)) return false;
+		if (xQueueReceive(queue, &result, pdMS_TO_TICKS(50)) == pdPASS && result.requestId == id) return true;
+	}
+}
 
 struct NandIoMetrics {
 	uint32_t accepted[3] = {};

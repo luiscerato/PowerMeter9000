@@ -13,7 +13,7 @@ async function run() {
             let scans=0,fail=false,statusPolls=0,readBack=false,applyCount=0;
             const config={'wifi-mode':1,'sta-ssid':'Taller','staticIp':true,'sta-ip':'192.168.1.90','sta-mask':'255.255.254.0','sta-gw':'192.168.0.1','sta-dns1':'8.8.8.8','sta-dns2':'4.4.4.4',
                 'ap-ssid':'Medidor','ap-ip':'192.168.4.1','ap-mask':'255.255.255.0','ap-gw':'192.168.4.1','ap-hide':false,'ap-custom-ip':false,
-                'time-server':'ar.pool.ntp.org','time-sync':true,'time-minwest':-180,'time-dsttime':0,staHasPass:true,apHasPass:true,connected:true,address:'192.168.1.90',recovery:false};
+                'time-server':'ar.pool.ntp.org','time-sync':true,'time-minwest':-180,'time-dsttime':0,staHasPass:true,apHasPass:true,connected:true,address:'192.168.1.90',recovery:false,mqttEnabled:true,mqttRecovery:false};
             page.on('pageerror',e=>errors.push(e.message));
             await page.route('http://network.test/**',async route=>{
                 const request=route.request(),url=new URL(request.url());
@@ -26,7 +26,7 @@ async function run() {
                         for(const key of ['staticIp','ap-hide','ap-custom-ip','time-sync'])config[key]=values[key]==='1';
                         for(const prefix of ['sta','ap'])if(Object.hasOwn(values,prefix+'-pass'))config[prefix+'HasPass']=!!values[prefix+'-pass'];
                         statusPolls=0;
-                        return route.fulfill({json:{ok:true,verified:true,restartRequired:false,pending:3,apply:'saved'}});
+                        return route.fulfill({json:{ok:true,restartRequired:false,pending:3,apply:'saved'}});
                     }
                     readBack=true;
                     return route.fulfill(fail?{status:503,body:'offline'}:{json:config});
@@ -35,6 +35,11 @@ async function run() {
                     assert.equal(readBack,true);assert.equal(new URLSearchParams(request.postData()).get('services'),'3');
                     ++applyCount;return route.fulfill({status:202,json:{ok:true,apply:'wait'}});
                 }
+                if(url.pathname==='/network/mqtt-recovery') {
+                    assert.equal(request.headers()['x-powermeter-maintenance'],'1');
+                    config.mqttRecovery=new URLSearchParams(request.postData()).get('enabled')==='1';
+                    return route.fulfill({json:{enabled:config.mqttRecovery}});
+                }
                 if(url.pathname==='/network/status')return route.fulfill({json:{apply:++statusPolls===1?'wait':'ok'}});
                 if(url.pathname==='/network/scan')return route.fulfill({json:++scans===1?{scan:'running',list:[]}:
                     {scan:'completed',list:[{ssid:'Red "abierta" <x>',rssi:-45,auth:'OPEN'},{ssid:'Taller',rssi:-60,auth:'WPA2_PSK'}]}});
@@ -42,10 +47,14 @@ async function run() {
             });
             await page.goto('http://network.test/');
             for(const file of ['lib/bootstrap.min.css','style.css'])await page.addStyleTag({path:'data/'+file});
-            for(const file of ['lib/jquery-3.6.4.min.js','index.js','network_settings.js'])await page.addScriptTag({path:'data/'+file});
+            for(const file of ['lib/jquery-3.6.4.min.js','material_icons.js','index.js','network_settings.js'])await page.addScriptTag({path:'data/'+file});
             await page.evaluate(async()=>{window.board={IP:'http://network.test',timeout:1000};$('#settings_network').html(createNetworkSettingsHtml());initNetworkSettings();await loadNetworkSettings();});
             assert.equal(await page.inputValue('#net_sta-pass'),'');
             assert.equal(await page.isEnabled('#net_sta-ip'),true);
+            assert.equal(await page.isChecked('#networkMqttRecovery'),false);
+            await page.check('#networkMqttRecovery');
+            await page.waitForFunction(()=>document.getElementById('networkMqttRecoveryStatus').textContent==='Guardado.');
+            assert.equal(config.mqttRecovery,true);
             await page.uncheck('#net_staticIp');assert.equal(await page.isDisabled('#net_sta-ip'),true);
             await page.click('#networkSettingsForm button[type=submit]');
             await page.waitForFunction(()=>document.getElementById('networkSettingsStatus').textContent.includes('aplicadas sin reiniciar'));

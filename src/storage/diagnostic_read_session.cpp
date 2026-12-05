@@ -1,4 +1,6 @@
 #include "diagnostic_read_session.h"
+#include "read_copy_guard.h"
+#include "../web/data_read_channel.h"
 #include "../diagnostic_logger.h"
 #include "../memory_diagnostics.h"
 #include "ESPAsyncWebServer.h"
@@ -15,6 +17,7 @@ bool DiagnosticReadSession::beginLatest(DiagnosticLogger& logger, DiagnosticStor
 	releaseBuffers();
 	if (!memoryHasRoom(sizeof(DiagnosticBinarySnapshot), bufferCount * pageSize + 3072 + 512 + 16 * 1024)) return false;
 	snapshot = new (std::nothrow) DiagnosticBinarySnapshot;
+	trackAllocation(snapshot, sizeof(DiagnosticBinarySnapshot), "diagSnapshot");
 	if (!snapshot || !logger.captureStoreSnapshot(*snapshot)) {
 		releaseBuffers();
 		return false;
@@ -54,7 +57,10 @@ bool DiagnosticReadSession::beginBlock(NandPartition& partition, uint16_t block,
 	if (!nandCount || nandCount > WinbondSpiNand::pagesPerBlock || !partition.isEnabled()) return false;
 	if (!memoryHasRoom(3072, bufferCount * pageSize + 512 + 16 * 1024)) return false;
 	for (uint8_t index = 0; index < bufferCount; ++index) {
-		if (!buffers[index]) buffers[index] = new (std::nothrow) uint8_t[pageSize];
+		if (!buffers[index]) {
+			buffers[index] = new (std::nothrow) uint8_t[pageSize];
+			trackAllocation(buffers[index], pageSize, "diagRead");
+		}
 		if (!buffers[index]) { releaseTransferBuffers(); return false; }
 	}
 	freeQueue = xQueueCreateStatic(bufferCount, sizeof(uint8_t), freeData, &freeControl);
@@ -70,7 +76,7 @@ bool DiagnosticReadSession::beginBlock(NandPartition& partition, uint16_t block,
 	currentBuffer = bufferCount;
 	currentOffset = 0;
 	lastConsumerMs = millis();
-	lastUsedMs = lastConsumerMs;
+	lastUsedMs = lastConsumerMs.load();
 	producerFailed = false;
 	if (++sessionId == 0) ++sessionId;
 	totalBytes = responseHeaderSize + size_t(ramCount + nandCount) * pageSize;
@@ -88,8 +94,10 @@ bool DiagnosticReadSession::beginBlock(NandPartition& partition, uint16_t block,
 		responseHeader[16 + index] = uint8_t(recentSequence >> (8 * index));
 	active = true;
 	taskRunning = true;
+	retainDataRead();
 	if (xTaskCreatePinnedToCore(taskEntry, "diagRead", 3072, this, 1, nullptr,
 		tskNO_AFFINITY) != pdPASS) {
+		releaseDataRead();
 		active = false;
 		taskRunning = false;
 		releaseTransferBuffers();
@@ -101,13 +109,13 @@ bool DiagnosticReadSession::beginBlock(NandPartition& partition, uint16_t block,
 // Entrega primero la cabecera, luego paginas completas ya precargadas.
 size_t DiagnosticReadSession::copyChunk(uint8_t* destination, size_t capacity, size_t offset, uint32_t id)
 {
-	if (id != sessionId || !active) return 0;
+	readCopyGuard copy(consumerCopying);
+	if (!copy || id != sessionId || !active) return 0;
 	if (!destination || offset >= totalBytes) { cancel(id); return 0; }
-	lastConsumerMs = millis();
-	lastUsedMs = lastConsumerMs;
 	if (offset < responseHeaderSize) {
 		const size_t count = min(capacity, size_t(responseHeaderSize) - offset);
 		memcpy(destination, responseHeader + offset, count);
+		if (count) lastUsedMs = lastConsumerMs = millis();
 		return count;
 	}
 	if (currentBuffer == bufferCount) {
@@ -120,6 +128,7 @@ size_t DiagnosticReadSession::copyChunk(uint8_t* destination, size_t capacity, s
 	}
 	const size_t count = min(capacity, pageSize - currentOffset);
 	memcpy(destination, buffers[currentBuffer] + currentOffset, count);
+	if (count) lastUsedMs = lastConsumerMs = millis();
 	currentOffset += count;
 	if (currentOffset == pageSize) {
 		xQueueSend(freeQueue, &currentBuffer, 0);
@@ -181,9 +190,11 @@ void DiagnosticReadSession::releaseBuffers()
 // Devuelve los buffers de la transferencia a RAM; se llama sin lecturas NAND ni copias HTTP pendientes.
 void DiagnosticReadSession::releaseTransferBuffers()
 {
+	untrackAllocation(snapshot);
 	delete snapshot;
 	snapshot = nullptr;
 	for (uint8_t index = 0; index < bufferCount; ++index) {
+		untrackAllocation(buffers[index]);
 		delete[] buffers[index];
 		buffers[index] = nullptr;
 	}
@@ -193,6 +204,7 @@ void DiagnosticReadSession::releaseTransferBuffers()
 void DiagnosticReadSession::taskEntry(void* parameter)
 {
 	static_cast<DiagnosticReadSession*>(parameter)->taskLoop();
+	releaseDataRead();
 	vTaskDelete(nullptr);
 }
 
@@ -212,12 +224,14 @@ void DiagnosticReadSession::taskLoop()
 		else {
 			const uint8_t page = uint8_t(nandPageCount - 1 - (producedPages - ramPageCount));
 			NandIoResult result;
-			while (xQueueReceive(completionQueue, &result, 0) == pdPASS) {}
+			const uint32_t readId = readTicket.arm();
 			ready = source->submitReadPage(responseBlock, page, 0, buffers[index], pageSize,
-				StoragePriority::low, completionQueue);
+				StoragePriority::low, completionQueue, readId, nullptr, &readTicket);
 			if (ready) {
-				// Una lectura aceptada retiene su buffer hasta completarse, aunque HTTP ya se haya desconectado.
-				while (xQueueReceive(completionQueue, &result, pdMS_TO_TICKS(100)) != pdPASS) vTaskDelay(1);
+				if (!waitStreamRead(readTicket, readId, completionQueue, result, [this]() {
+					if (millis() - lastConsumerMs > 5000U) active = false;
+					return !active;
+				}) || !active) break;
 				ready = result.success;
 			}
 			if (!ready) memset(buffers[index], 0xFF, pageSize);
@@ -227,7 +241,9 @@ void DiagnosticReadSession::taskLoop()
 			if (uint32_t(millis() - lastConsumerMs) > 5000U) { producerFailed = true; break; }
 		}
 	}
-	while (active) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+	while (active && millis() - lastConsumerMs <= 5000U) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+	active = false;
+	while (consumerCopying) vTaskDelay(1);
 	releaseTransferBuffers();
 	taskRunning = false;
 }

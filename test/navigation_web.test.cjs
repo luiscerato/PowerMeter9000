@@ -19,6 +19,9 @@ async function run() {
         const page = await browser.newPage({viewport: {width: 1280, height: 900}});
         const errors = [];
         const eventState=defaultState();
+        const deviceId = 'c4c07612cfa4', fastEpoch = '0123456789abcdef', waveEpoch = 'fedcba9876543210';
+        const newestHistory = 1795483600, historyIdentity = deviceId + ':1234567890abcdef';
+        const homeRequests = [];
         let storageFormatCalls = 0;
         let storageFormatConfirmation = "";
         let partitionFormatCalls = 0;
@@ -27,6 +30,15 @@ async function run() {
         page.on('pageerror', error => errors.push(error.message));
         await page.route('http://app.test/**', async route => {
             const url = new URL(route.request().url());
+            if (url.pathname === '/capture-cache') return route.fulfill({json:{ready:true, deviceId, fastEpoch, waveEpoch}});
+            if (url.pathname === '/events/status' && !url.search) {
+                homeRequests.push(url.pathname);
+                return route.fulfill({json:{ready:true, last:45, seq:1, cfg:1, wave:{on:true, pre:96}, lim:{point:3660,pages:5}}});
+            }
+            if (url.pathname === '/history' && !url.search) {
+                homeRequests.push(url.pathname);
+                return route.fulfill({json:{ready:true, identity:historyIdentity, oldestTimestamp:newestHistory - 7200, newestTimestamp:newestHistory}});
+            }
             if(url.pathname.startsWith('/events/'))return routeEvents(route,eventState);
             if (url.pathname === '/storage') return route.fulfill({json: {
                 state: 'ready', nand: {blocks: 2048, capacityBytes: 268435456},
@@ -92,9 +104,21 @@ async function run() {
                 return route.fulfill({status: 404, body: ''});
             return route.fulfill({body: fs.readFileSync(fileName), contentType: contentType(fileName)});
         });
+        await page.addInitScript(({deviceId, fastEpoch, historyIdentity, newestHistory}) => {
+            localStorage.setItem('powerMeter.home.events.' + deviceId + ':' + fastEpoch, '42');
+            localStorage.setItem('powerMeter.home.history.' + historyIdentity, String(newestHistory - 3600));
+        }, {deviceId, fastEpoch, historyIdentity, newestHistory});
         await page.goto('http://app.test/');
         await page.waitForFunction(() => document.getElementById('appRoot').style.display !== 'none');
-        assert.equal(await page.textContent('#pageTitle'), 'Resumen');
+        assert.equal(await page.textContent('#pageTitle'), 'Power Meter');
+        await page.waitForFunction(() => document.querySelector('[data-home-update="history"]').hidden === false);
+        assert.match(await page.locator('[data-home-update="events"]').first().textContent(), /3 capturas nuevas/);
+        assert.match(await page.locator('[data-home-update="history"]').textContent(), /1 h/);
+        assert.deepEqual(homeRequests, ['/events/status', '/history']);
+        assert.equal(await page.locator('#home table').count(), 0);
+        assert.equal(await page.locator('#home .homeAccess').count(), 8);
+        assert.equal(await page.locator('.homeAccess svg use').evaluateAll(items =>
+            items.every(item => item.getBBox().width > 130)), true);
         await page.evaluate(() => {
             const phase = {r: 230, s: 231, t: 229, n: 0, avg: 230};
             const current = {r: 10, s: 8, t: 6, n: 0, avg: 8};
@@ -108,7 +132,10 @@ async function run() {
         assert.equal(await page.textContent('#gridVoltage_r'), '230.00 V');
         assert.equal(await page.textContent('#gridCurrent_s'), '8.000 A');
         assert.equal(await page.textContent('#gridVoltage_t'), '229.00 V');
+        assert.equal(await page.locator('#gridStatusCard_n .vrmsN').textContent(), '0.00 V');
         await page.screenshot({path: path.join(root, '.pio/build/grid-web/summary-states-1280.png')});
+        await page.locator('.homeAccess[href="#allMeasures"]').click();
+        assert.equal(await page.textContent('#pageTitle'), 'Mediciones');
         assert.ok(Math.abs(Number(await page.locator('#phasorVoltageS').getAttribute('x2')) - 105) < 1);
         assert.ok(Math.abs(Number(await page.locator('#phasorVoltageS').getAttribute('y2')) - 56) < 1);
         assert.ok(Math.abs(Number(await page.locator('#phasorCurrentR').getAttribute('x2')) - 269) < 1);
@@ -116,8 +143,15 @@ async function run() {
         assert.equal(await page.locator('#phasorCurrentR').evaluate(el => el.style.display), 'none');
         await page.check('#phasorShowCurrent');
         await page.screenshot({path: path.join(root, '.pio/build/grid-web/phasors-1280.png')});
+        await page.click('#navindex');
         await page.setViewportSize({width: 390, height: 900});
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        assert.equal(await page.locator('.homeAccess').evaluateAll(cards => cards.every(card => {
+            const tile = card.getBoundingClientRect(), art = card.querySelector('svg').getBoundingClientRect(),
+                label = card.querySelector('span').getBoundingClientRect();
+            return art.width >= tile.width - 2 && art.height >= tile.height - 2 && label.bottom < tile.bottom &&
+                label.right <= tile.right && getComputedStyle(card).backgroundImage.startsWith('linear-gradient');
+        })), true);
         const statusCardPositions = await page.locator('.gridStatusCard').evaluateAll(cards => cards.map(card => {
             const rect = card.getBoundingClientRect();
             return {left: rect.left, top: rect.top};
@@ -127,6 +161,7 @@ async function run() {
         assert.equal(statusCardPositions[2].top, statusCardPositions[3].top);
         await page.evaluate(() => scrollTo(0, 0));
         await page.screenshot({path: path.join(root, '.pio/build/grid-web/summary-states-390.png')});
+        await page.locator('.homeAccess[href="#allMeasures"]').click();
         await page.screenshot({path: path.join(root, '.pio/build/grid-web/phasors-390.png')});
         await page.setViewportSize({width: 1280, height: 900});
         for (const [pageId, title] of [['allMeasures', 'Mediciones'], ['gridEvents', 'Eventos'], ['scopePage', 'Osciloscopio'], ['settings', 'Configuración']]) {
@@ -134,6 +169,7 @@ async function run() {
             assert.equal(await page.textContent('#pageTitle'), title);
             assert.equal(await page.locator('[data-page="' + pageId + '"]').getAttribute('aria-current'), 'page');
         }
+        assert.equal(await page.evaluate(() => Object.values(localStorage).includes('45')), true);
         await page.click('[data-page="settings"]');
         await page.evaluate(() => { document.activeElement.blur(); scrollTo(0, 0); });
         assert.deepEqual(await page.locator('.app-page-link.active').evaluateAll(links => links.map(link => link.dataset.page)), ['settings']);

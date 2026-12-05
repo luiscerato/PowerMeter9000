@@ -86,12 +86,18 @@ bool NandIoService::dequeueRequest(NandIoRequest& request)
 // Ejecuta una operacion fisica y entrega el resultado en la cola indicada.
 void NandIoService::processRequest(const NandIoRequest& request)
 {
+	if (request.readTicket && !request.readTicket->claim(request.requestId)) {
+		// El lector cancelo antes de que empecemos. Ni data ni su cola se deben tocar.
+		if (request.partition) request.partition->completeRequest();
+		return;
+	}
 	NandIoResult result;
 	result.requestId = request.requestId;
 	result.context = request.context;
 	const uint32_t startedUs = micros();
 	const uint32_t absolutePage = uint32_t(request.physicalBlock) * nand.geometry().pagesPerBlock + request.page;
-	if (request.operation == NandOperation::programPage || request.operation == NandOperation::eraseBlock)
+	if (request.operation == NandOperation::programPage || request.operation == NandOperation::programSector ||
+		request.operation == NandOperation::eraseBlock)
 		ensureWriteSession();
 
 	switch (request.operation) {
@@ -100,6 +106,10 @@ void NandIoService::processRequest(const NandIoRequest& request)
 		break;
 	case NandOperation::programPage:
 		result.success = nand.programPage(absolutePage, request.data, request.length, result.nandStatus);
+		break;
+	case NandOperation::programSector:
+		result.success = nand.programSector(absolutePage, request.column / WinbondSpiNand::sectorDataSize,
+			request.data, result.nandStatus);
 		break;
 	case NandOperation::eraseBlock:
 		result.success = nand.eraseBlock(request.physicalBlock, result.nandStatus);
@@ -112,7 +122,9 @@ void NandIoService::processRequest(const NandIoRequest& request)
 	result.elapsedUs = micros() - startedUs;
 	result.transferredBytes = result.success && request.operation != NandOperation::eraseBlock ? request.length : 0;
 	if (!result.success) result.error = (result.nandStatus & 0x01) ? NandIoError::timeout : NandIoError::nandFailure;
-	if (request.completionQueue && xQueueSend(request.completionQueue, &result, 0) != pdPASS) {
+	// Un lector con ticket usa una cola privada de un elemento y un solo pedido en curso.
+	if (request.readTicket) xQueueOverwrite(request.completionQueue, &result);
+	else if (request.completionQueue && xQueueSend(request.completionQueue, &result, 0) != pdPASS) {
 		result.error = NandIoError::completionQueueFull;
 	}
 	recordCompletion(request, result);
@@ -126,8 +138,13 @@ bool NandIoService::isValidRequest(const NandIoRequest& request) const
 	if (request.physicalBlock >= geometry.blockCount || request.page >= geometry.pagesPerBlock) return false;
 	if (request.operation == NandOperation::eraseBlock) return true;
 	if (!request.data || !request.length) return false;
+	if (request.readTicket && (request.operation != NandOperation::readPage || !request.completionQueue ||
+		!(request.requestId & 1U))) return false;
 	if (request.operation == NandOperation::readBadBlockMarker) return request.length >= 1;
 	if (request.operation == NandOperation::programPage) return request.column == 0 && request.length <= geometry.pageDataSize;
+	if (request.operation == NandOperation::programSector)
+		return request.length == WinbondSpiNand::sectorDataSize && request.column % WinbondSpiNand::sectorDataSize == 0 &&
+			uint32_t(request.column) + request.length <= geometry.pageDataSize;
 	return uint32_t(request.column) + request.length <= geometry.pageDataSize;
 }
 
@@ -158,9 +175,10 @@ void NandIoService::recordSubmission(StoragePriority priority, bool accepted)
 // Registra tiempos, bytes y errores de una operacion finalizada.
 void NandIoService::recordCompletion(const NandIoRequest& request, const NandIoResult& result)
 {
-	const uint8_t index = uint8_t(request.operation);
+	const auto operation = request.operation == NandOperation::programSector ? NandOperation::programPage : request.operation;
+	const uint8_t index = uint8_t(operation);
 	portENTER_CRITICAL(&metricsMutex);
-	metrics.lastOperation = request.operation;
+	metrics.lastOperation = operation;
 	metrics.lastError = result.error;
 	if (result.success) {
 		++metrics.completed[index];
@@ -174,7 +192,7 @@ void NandIoService::recordCompletion(const NandIoRequest& request, const NandIoR
 			metrics.bytesRead += result.transferredBytes;
 			metrics.recentReadBytes += result.transferredBytes;
 		}
-		if (request.operation == NandOperation::programPage) {
+		if (operation == NandOperation::programPage) {
 			metrics.bytesWritten += result.transferredBytes;
 			metrics.recentWrittenBytes += result.transferredBytes;
 		}

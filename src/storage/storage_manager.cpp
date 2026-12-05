@@ -118,6 +118,7 @@ bool StorageManager::getHistoryCacheEpoch(uint64_t& epoch) const
 // Inicia el formateo destructivo cuando la NAND esta disponible y no hay otra tarea de formato.
 bool StorageManager::startFormat()
 {
+	if (consumptionFast.isEnabled()) return false;
 	if ((mountState != StorageState::unformatted && mountState != StorageState::formatError &&
 		mountState != StorageState::ready) || !nandService.isRunning() || !reserveFormatTask()) return false;
 	StorageLayout layout;
@@ -209,6 +210,59 @@ NandPartition& StorageManager::partition(StoragePartitionId id)
 NandIoService& StorageManager::ioService()
 {
 	return nandService;
+}
+
+// Excluye el formateo durante la publicacion; sin parametros.
+bool StorageManager::reserveWebFsUpload()
+{
+	if (!reserveFormatTask()) return false;
+	if (isReady()) return true;
+	releaseFormatTask();
+	return false;
+}
+
+// Libera la reserva de publicacion; sin parametros.
+void StorageManager::releaseWebFsUpload()
+{
+	releaseFormatTask();
+}
+
+bool StorageManager::reserveNetworkRecovery()
+{
+	return reserveFormatTask();
+}
+
+void StorageManager::releaseNetworkRecovery()
+{
+	releaseFormatTask();
+}
+
+// Opera en la pagina cero del bloque reservado; operation, sector y data definen la solicitud.
+bool StorageManager::runSectorTest(NandOperation operation, uint8_t sector, uint8_t* data)
+{
+	if (sector >= 4 || (operation != NandOperation::readPage && operation != NandOperation::programSector &&
+		operation != NandOperation::eraseBlock) || !reserveFormatTask()) return false;
+	bool success = false;
+	if (isReady() && sectorTestBlock != NandPartition::invalidBlock) {
+		static StaticQueue_t queueStorage;
+		static uint8_t queueData[sizeof(NandIoResult)];
+		static QueueHandle_t queue = xQueueCreateStatic(1, sizeof(NandIoResult), queueData, &queueStorage);
+		NandIoRequest request;
+		request.operation = operation;
+		request.physicalBlock = sectorTestBlock;
+		request.column = sector * WinbondSpiNand::sectorDataSize;
+		request.data = data;
+		request.length = data ? WinbondSpiNand::sectorDataSize : 0;
+		request.completionQueue = queue;
+		NandIoResult result;
+		// El servicio conserva el buffer y la cola hasta entregar la respuesta.
+		success = request.completionQueue && nandService.submit(request) &&
+			xQueueReceive(request.completionQueue, &result, portMAX_DELAY) == pdPASS && result.success;
+		if (success && operation == NandOperation::readPage)
+			Serial.printf("NAND prueba S%u: status=%02X\n", unsigned(sector + 1), unsigned(result.nandStatus));
+	}
+	releaseFormatTask();
+	return success;
 }
 
 // Devuelve el escritor asociado a la particion de historico.
@@ -665,7 +719,22 @@ void StorageManager::applyMetadata(const MetadataHeader& header)
 	gridPartition.configure(nandService, usableBlockBitmap, blocks, header.layout.gridEvents.startBlock, header.layout.gridEvents.blockCount);
 	const uint16_t webBlocks = header.layout.diagnostics.blockCount >= 128 ? 24 : 0;
 	const uint16_t diagnosticsBlocks = header.layout.diagnostics.blockCount >= 128 ? 80 : header.layout.diagnostics.blockCount;
+	const bool hasConsumption = diagnosticsBlocks == 80 && webBlocks == 24 && nand.geometry().eccStrength == 8;
 	diagnosticPartition.configure(nandService, usableBlockBitmap, blocks, header.layout.diagnostics.startBlock, diagnosticsBlocks);
+	sectorTestBlock = NandPartition::invalidBlock;
+	if (diagnosticsBlocks > 1 && diagnosticPartition.isUsableBlock(diagnosticsBlocks - 1)) {
+		sectorTestBlock = header.layout.diagnostics.startBlock + diagnosticsBlocks - 1;
+		diagnosticPartition.configure(nandService, usableBlockBitmap, blocks, header.layout.diagnostics.startBlock,
+			diagnosticsBlocks - 1);
+	}
+	if (hasConsumption)
+		diagnosticPartition.configure(nandService, usableBlockBitmap, blocks, header.layout.diagnostics.startBlock, 47);
+	consumptionFast.configure(nandService, usableBlockBitmap, blocks, header.layout.diagnostics.startBlock + 47,
+		hasConsumption ? 16 : 0);
+	consumptionArchive.configure(nandService, usableBlockBitmap, blocks, header.layout.diagnostics.startBlock + 63,
+		hasConsumption ? 16 : 0);
+	consumptionFast.setEnabled(hasConsumption);
+	consumptionArchive.setEnabled(hasConsumption);
 	webBankAPartition.configure(nandService, usableBlockBitmap, blocks,
 		header.layout.diagnostics.startBlock + diagnosticsBlocks, webBlocks);
 	webBankBPartition.configure(nandService, usableBlockBitmap, blocks,

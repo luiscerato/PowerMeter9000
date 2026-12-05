@@ -3,12 +3,11 @@
 #include <Arduino.h>
 #include <esp_wifi.h>
 #include <ArduinoOTA.h>
-#include <RemoteDebug.h>
+#include "debug_log.h"
 #include <AsyncMqttClient.h>
 #include "esp_sntp.h"
 #include <WiFiMulti.h>
 
-extern RemoteDebug Debug;	//Acceso a las funciones de debugger remoto
 extern AsyncMqttClient mqtt;
 
 enum class Wifi_Mode : int32_t
@@ -64,6 +63,8 @@ enum WiFiChar : char
 
 
 void MQTTStart();
+// Indica si el cliente arranco habilitado por configuracion; sin parametros.
+bool mqttServiceEnabled();
 
 void UtilsInitSettings();
 
@@ -71,9 +72,6 @@ void UtilsInitSettings();
 bool UtilsLoadDeafultSettings();
 
 void UtilsLoop();
-
-void DebugStart();
-
 
 void WifiStart();
 

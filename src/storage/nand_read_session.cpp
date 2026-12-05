@@ -1,4 +1,6 @@
 #include "nand_read_session.h"
+#include "read_copy_guard.h"
+#include "../web/data_read_channel.h"
 #include "ESPAsyncWebServer.h"
 
 constexpr size_t NandReadSession::pageSize;
@@ -23,10 +25,14 @@ bool NandReadSession::begin(NandPartition& partition, uint16_t block, uint8_t pa
 	for (uint8_t index = 0; index < bufferCount; ++index) xQueueSend(freeQueue, &index, 0);
 	source = &partition; total = totalBytes; produced = 0; currentBuffer = bufferCount; lastConsumerMs = millis();
 	firstBlock = block; firstPage = page;
-	currentLength = 0; currentOffset = 0; producerFailed = false; active = true;
+	currentLength = 0; currentOffset = 0; producerFailed = false;
 	if (++sessionId == 0) ++sessionId;
-	if (xTaskCreatePinnedToCore(readTaskEntry, "nandRead", 2048, this, 1, &taskHandle, tskNO_AFFINITY) != pdPASS) {
-		active = false; taskHandle = nullptr; return false;
+	taskRunning = true;
+	active = true;
+	retainDataRead();
+	if (xTaskCreatePinnedToCore(readTaskEntry, "nandRead", 2048, this, 1, nullptr, tskNO_AFFINITY) != pdPASS) {
+		releaseDataRead();
+		active = false; taskRunning = false; return false;
 	}
 	return true;
 }
@@ -34,9 +40,9 @@ bool NandReadSession::begin(NandPartition& partition, uint16_t block, uint8_t pa
 // Copia datos ya precargados o pide al servidor que reintente cuando el productor aun esta leyendo.
 size_t NandReadSession::copyChunk(uint8_t* dest, size_t maxLen, size_t index, uint32_t id)
 {
-	if (id != sessionId || !active) return 0;
+	readCopyGuard copy(consumerCopying);
+	if (!copy || id != sessionId || !active) return 0;
 	if (!dest || index >= total) { cancel(id); return 0; }
-	lastConsumerMs = millis();
 	if (currentBuffer == bufferCount) {
 		if (xQueueReceive(readyQueue, &currentBuffer, 0) != pdPASS) {
 			if (producerFailed) { cancel(id); return 0; }
@@ -46,6 +52,7 @@ size_t NandReadSession::copyChunk(uint8_t* dest, size_t maxLen, size_t index, ui
 	}
 	const size_t count = min(maxLen, currentLength - currentOffset);
 	memcpy(dest, buffers[currentBuffer] + currentOffset, count);
+	if (count) lastConsumerMs = millis();
 	currentOffset += count;
 	if (currentOffset == currentLength) {
 		xQueueSend(freeQueue, &currentBuffer, 0); currentBuffer = bufferCount;
@@ -61,12 +68,13 @@ uint32_t NandReadSession::getId() const { return sessionId; }
 void NandReadSession::cancel(uint32_t id) { if (id == sessionId) active = false; }
 
 // Indica si la sesion aun reserva buffers para una respuesta HTTP.
-bool NandReadSession::isActive() const { return active || taskHandle; }
+bool NandReadSession::isActive() const { return active || taskRunning; }
 
 // Entra al productor de paginas y elimina la tarea al finalizar.
 void NandReadSession::readTaskEntry(void* parameter)
 {
 	static_cast<NandReadSession*>(parameter)->readTaskLoop();
+	releaseDataRead();
 	vTaskDelete(nullptr);
 }
 
@@ -84,14 +92,16 @@ void NandReadSession::readTaskLoop()
 		const uint8_t page = pageIndex % WinbondSpiNand::pagesPerBlock;
 		const size_t length = min(pageSize, total - produced);
 		NandIoResult result;
-		while (xQueueReceive(completionQueue, &result, 0) == pdPASS) {}
+		const uint32_t readId = readTicket.arm();
 		if (!source->submitReadPage(block, page, 0, buffers[bufferIndex], length,
-			StoragePriority::low, completionQueue)) {
+			StoragePriority::low, completionQueue, readId, nullptr, &readTicket)) {
 			producerFailed = true; break;
 		}
-		// Un timeout de consumidor no permite reciclar el buffer mientras NAND lo esta usando.
-		while (xQueueReceive(completionQueue, &result, pdMS_TO_TICKS(100)) != pdPASS) vTaskDelay(1);
-		if (!result.success) {
+		const bool completed = waitStreamRead(readTicket, readId, completionQueue, result, [this]() {
+			if (millis() - lastConsumerMs > 5000U) active = false;
+			return !active;
+		});
+		if (!completed || !active || !result.success) {
 			producerFailed = true; break;
 		}
 		produced += length;
@@ -101,5 +111,8 @@ void NandReadSession::readTaskLoop()
 	}
 	if (produced < total) active = false;
 	if (onReadFinished) { onReadFinished(); onReadFinished = nullptr; }
-	taskHandle = nullptr;
+	while (active && millis() - lastConsumerMs <= 5000U) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+	active = false;
+	while (consumerCopying) vTaskDelay(1);
+	taskRunning = false;
 }

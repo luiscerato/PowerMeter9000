@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const {buildEventHistory, filterEventHistoryIntervals} = require('../data/event_history.js');
+const {buildEventHistory, filterEventHistoryIntervals, hatchEventHistoryInterval, eventHistoryColor} = require('../data/event_history.js');
 const base = Date.UTC(2026, 9, 21);
 
 test('selecciona tipos independientes sin confundir cortes de red, corriente y normalidad', () => {
@@ -102,7 +102,7 @@ test('un reinicio no interrumpe el corte de otra entrada', () => {
 test('una secuencia incoherente queda parcial en lugar de inventar continuidad', () => {
     const result = episodes([capture(1, 1000, [record(0, 1, 4)]), capture(2, 15000, [record(0, 2, 1, 3000)])]);
     assert.equal(result.length, 2);
-    assert.ok(result.some(item => item.state === 4 && !item.endKnown && item.uncertain));
+    assert.ok(result.some(item => item.state === 4 && !item.endKnown && item.uncertain && hatchEventHistoryInterval(item)));
 });
 
 test('excluye pruebas y horas estimadas, y conserva los avisos de CRC y registros perdidos', () => {
@@ -121,6 +121,31 @@ test('prolonga el estado normal tras el retorno aunque no haya otro evento', () 
     assert.equal(normal.end, base + 60000);
     assert.equal(normal.endKnown, false);
     assert.equal(normal.uncertain, false);
+});
+
+test('una fuente parcial no raya un estado registrado, pero conserva la incertidumbre', () => {
+    const {intervals} = buildEventHistory([
+        capture(1, 1000, [record(0, 4, 1)]),
+        capture(2, 5000, [record(0, 0, 1)], {startup: true, partial: true}),
+        capture(3, 6000, [record(1, 1, 4)], {partial: true})
+    ], base, base + 60000);
+    const normal = intervals.find(item => item.lane === '0:V' && item.state === 1);
+    const outage = intervals.find(item => item.lane === '1:V' && item.state === 4);
+    assert.equal(normal.lastObserved, true);
+    assert.equal(normal.uncertain, true);
+    assert.equal(hatchEventHistoryInterval(normal), false);
+    assert.equal(hatchEventHistoryInterval({...normal, lastObserved: false}), false);
+    assert.equal(outage.uncertain, true);
+    assert.equal(hatchEventHistoryInterval(outage), false);
+});
+
+test('los estados y eventos de historial usan colores distinguibles', () => {
+    const items = [
+        {state: 1, subject: 0}, {state: 2, subject: 0}, {state: 2, subject: 4},
+        {state: 3, subject: 0}, {state: 4, subject: 0}, {state: 5, subject: 0, current: true},
+        {point: 1}, {point: 2}, {point: 3}
+    ];
+    assert.equal(new Set(items.map(eventHistoryColor)).size, items.length);
 });
 
 test('une la normalidad entre transiciones sin duplicarla', () => {

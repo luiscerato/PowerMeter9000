@@ -95,7 +95,7 @@ async function requestMeterData(path, onSuccess, onFail) {
 async function refreshMeterPolling() {
     if (!meterPolling.active) return;
     await requestMeterData("meter", meterOk, meterFail);
-    if (++meterPolling.cycle % 5 === 1) {
+    if (showAppPage.current === "allMeasures" && ++meterPolling.cycle % 5 === 1) {
         await requestMeterData("meter?energy", energyOk, energyFail);
         await requestMeterData("meter?angles", angleOk, angleFail);
         await requestMeterData("meter?thd", thdOk, thdFail);
@@ -271,7 +271,7 @@ const settingsBackupSections = [
 const backupNetworkKeys = [
     "wifi-mode", "sta-ssid", "sta-pass", "staticIp", "sta-ip", "sta-mask", "sta-gw", "sta-dns1", "sta-dns2",
     "ap-ssid", "ap-pass", "ap-hide", "ap-custom-ip", "ap-ip", "ap-mask", "ap-gw", "ota-enabled", "ota-name", "ota-pass",
-    "time-start", "time-dsttime", "time-minwest", "time-server", "time-sync", "debug-enabled", "debug-name", "debug-pass",
+    "time-start", "time-dsttime", "time-minwest", "time-server", "time-sync", "udp-key",
     "mqtt-enabled", "mqtt-server", "mqtt-port", "mqtt-user", "mqtt-pass",
 ];
 
@@ -350,10 +350,14 @@ function validateCaptureValues(values) {
 function validateNetworkValues(values) {
     const ranges={'wifi-mode':[0,3],'time-minwest':[-840,840],'time-dsttime':[-120,120],'time-start':[0,4294967295],'mqtt-port':[1,65535]};
     for(const [key,[min,max]] of Object.entries(ranges))if(Object.hasOwn(values,key)&&!settingsNumber(values[key],min,max,true))throw Error('Valor fuera de rango en '+key+'.');
-    for(const key of ['staticIp','ap-hide','ap-custom-ip','ota-enabled','time-sync','debug-enabled','mqtt-enabled'])
+    for(const key of ['staticIp','ap-hide','ap-custom-ip','ota-enabled','time-sync','mqtt-enabled'])
         if(Object.hasOwn(values,key))settingsBoolean(values[key]);
+    if(Object.hasOwn(values,'udp-key')) {
+        const length=new TextEncoder().encode(values['udp-key']).length;
+        if(typeof values['udp-key']!=='string'||length<16||length>64)throw Error('La clave de rescate UDP debe tener entre 16 y 64 bytes.');
+    }
     for(const [key,value] of Object.entries(values)) {
-        if(backupNetworkKeys.includes(key)&&!Object.hasOwn(ranges,key)&&!['staticIp','ap-hide','ap-custom-ip','ota-enabled','time-sync','debug-enabled','mqtt-enabled'].includes(key)) {
+        if(backupNetworkKeys.includes(key)&&!Object.hasOwn(ranges,key)&&!['staticIp','ap-hide','ap-custom-ip','ota-enabled','time-sync','mqtt-enabled'].includes(key)) {
             if(typeof value!=='string'||new TextEncoder().encode(value).length>255)throw Error('Texto inválido en '+key+'.');
         }
     }
@@ -388,6 +392,13 @@ function settingsIp(value) {
 // Inicializa la pestaña de opciones.
 function initSettingsUI() {
     $("#settings").html(createSettingsHtml());
+    $("#recordingPauseRefresh").on("click", () => updateRecordingPause());
+    $("#recordingPauseToggle").on("click", function () {
+        const paused = $(this).data("paused");
+        if (typeof paused !== "boolean") return;
+        if (!paused && !confirm("¿Pausar el guardado de eventos, oscilografías e histórico? La pausa se mantiene si reiniciás.")) return;
+        updateRecordingPause(!paused);
+    });
     initNetworkSettings();
     $("#btnLoadSettings").click(() => loadSettings("capture", true));
     $("#btnLoadCalibration").click(() => loadSettings("calibration", true));
@@ -428,7 +439,11 @@ function initSettingsUI() {
 
 // Crea el HTML base de las opciones.
 function createSettingsHtml() {
-    let html = '<div class="p-2"><ul class="nav nav-tabs" id="settingsTabs" role="tablist">';
+    let html = '<div class="p-2"><div class="d-flex align-items-center gap-2 flex-wrap mb-2">' +
+        '<strong>Mantenimiento</strong><span id="recordingPauseStatus" class="small" role="status"></span>' +
+        '<button id="recordingPauseToggle" class="btn btn-sm btn-outline-secondary" type="button" disabled>Pausar guardado</button>' +
+        createSettingsIconButton("recordingPauseRefresh", "Consultar estado", false) +
+        '</div><ul class="nav nav-tabs" id="settingsTabs" role="tablist">';
     const sections = [["grid", "Eventos de red"], ["network", "Red y hora"], ["history", "Registro histórico"], ["application", "Aplicación"], ["storage", "Almacenamiento NAND"], ["calibration", "Calibración"], ["backup", "Importar / exportar"]];
     sections.forEach(([key, label], i) => {
         html += '<li class="nav-item" role="presentation"><button class="nav-link' + (i ? '' : ' active') + '" id="settingsTab_' + key + '" data-section="' + key + '" data-bs-toggle="tab" data-bs-target="#settings_' + key + '" type="button" role="tab" aria-controls="settings_' + key + '" aria-selected="' + !i + '">' + label + '</button></li>';
@@ -439,8 +454,31 @@ function createSettingsHtml() {
         html += '<section class="tab-pane settingsPane' + (i ? '' : ' active') + '" id="settings_' + key + '" role="tabpanel" aria-labelledby="settingsTab_' + key + '">';
         html += contents[i] + '</section>';
     });
-    html += '</div></div><div class="modal fade" id="eventSettingsHelp" tabindex="-1" aria-labelledby="eventSettingsHelpTitle" aria-hidden="true"><div class="modal-dialog modal-dialog-centered modal-dialog-scrollable"><div class="modal-content"><div class="modal-header py-2"><h2 class="modal-title fs-6" id="eventSettingsHelpTitle"></h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar ayuda"></button></div><div class="modal-body small" id="eventSettingsHelpBody"></div></div></div></div>';
+    html += '</div></div><div class="modal fade" id="eventSettingsHelp" tabindex="-1" aria-labelledby="eventSettingsHelpTitle" aria-hidden="true"><div class="modal-dialog modal-dialog-centered modal-dialog-scrollable"><div class="modal-content"><div class="modal-header py-2"><h2 class="modal-title fs-6" id="eventSettingsHelpTitle"></h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar ayuda">' + materialIconSvg("close", "controlIcon") + '</button></div><div class="modal-body small" id="eventSettingsHelpBody"></div></div></div></div>';
     return html;
+}
+
+// Lee el modo del equipo o lo actualiza cuando paused es un booleano.
+async function updateRecordingPause(paused) {
+    const toggle = $("#recordingPauseToggle"), refresh = $("#recordingPauseRefresh"), status = $("#recordingPauseStatus");
+    if (refresh.prop("disabled")) return;
+    toggle.prop("disabled", true);
+    refresh.prop("disabled", true);
+    const changing = typeof paused === "boolean";
+    try {
+        const result = await $.ajax({
+            url: board.IP + "/recording/maintenance", cache: false, dataType: "json",
+            timeout: Math.max(board.timeout, 5000), type: changing ? "POST" : "GET",
+            ...(changing ? {headers: {"X-PowerMeter-Maintenance": "1"}, data: {paused: paused ? 1 : 0}} : {})
+        });
+        if (typeof result.paused !== "boolean") throw new Error("Estado invalido");
+        status.toggleClass("text-warning", result.paused).text(result.paused ? "Guardado pausado (FAST, Wave e Histórico)" : "Guardado activo");
+        toggle.data("paused", result.paused).text(result.paused ? "Reanudar guardado" : "Pausar guardado").prop("disabled", false);
+    } catch {
+        status.removeClass("text-warning").text("No se pudo confirmar el estado. Volvé a consultar.");
+    } finally {
+        refresh.prop("disabled", false);
+    }
 }
 
 // Crea la interfaz de respaldo y restauracion de configuracion.
@@ -1084,13 +1122,12 @@ function saveGridSettings(event) {
 
 // Crea un boton compacto; id/label lo identifican, save elige el icono y type su accion HTML.
 function createSettingsIconButton(id, label, save, type = "button") {
-    const path = save ? '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12l4 4v12a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8M7 3v5h8"/>' : '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-2L20 8M4 16l2.3 3A7 7 0 0 0 18 17"/>';
-    return '<button' + (id ? ' id="' + id + '"' : '') + ' type="' + type + '" class="btn btn-sm btn-outline-' + (save ? "success" : "secondary") + ' settingsIconButton" title="' + label + '" aria-label="' + label + '"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">' + path + '</svg></button>';
+    return '<button' + (id ? ' id="' + id + '"' : '') + ' type="' + type + '" class="btn btn-sm btn-outline-' + (save ? "success" : "secondary") + ' settingsIconButton materialIconButton" title="' + label + '" aria-label="' + label + '">' + materialIconSvg(save ? "save" : "autorenew", "controlIcon") + '</button>';
 }
 
 // Crea el acceso a la ayuda del bloque indicado por key; no envia formularios.
 function createEventSettingsHelpButton(key) {
-    return '<button type="button" class="btn btn-sm btn-outline-secondary settingsIconButton eventSettingsHelpButton" data-help="' + key + '" title="Ayuda de este bloque" aria-label="Ayuda de este bloque"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 2-3 4M12 17h.01"/></svg></button>';
+    return '<button type="button" class="btn btn-sm btn-outline-secondary settingsIconButton materialIconButton eventSettingsHelpButton" data-help="' + key + '" title="Ayuda de este bloque" aria-label="Ayuda de este bloque">' + materialIconSvg("help", "controlIcon") + '</button>';
 }
 
 // Muestra ayuda contextual en una ventana; key identifica limites, deteccion u oscilografias.

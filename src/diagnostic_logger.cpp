@@ -19,7 +19,8 @@ constexpr ModuleName moduleNames[] = {
 	{DiagnosticModule::wifi, "wifi"},
 	{DiagnosticModule::mqtt, "mqtt"},
 	{DiagnosticModule::tcp, "tcp"},
-	{DiagnosticModule::health, "health"}
+	{DiagnosticModule::health, "health"},
+	{DiagnosticModule::heap, "heap"}
 };
 
 // Devuelve el nombre compilado de moduleId, o un nombre generico si no existe.

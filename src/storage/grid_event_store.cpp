@@ -1,13 +1,18 @@
 #include "grid_event_store.h"
 #include "store_format_guard.h"
+#include "recording_pause.h"
 #include "wave_event_store.h"
+#include "storage_manager.h"
 #include "../manager_api.h"
 #include "../boot_timing.h"
+#include "../network_diagnostics.h"
+#include "../memory_diagnostics.h"
 #include <algorithm>
 #include <cstring>
 #include <sys/time.h>
 #include <esp_system.h>
 
+extern StorageManager storageManager;
 static std::atomic<GridEventStore*> mountedGridEventStore{nullptr};
 static constexpr uintptr_t eraseCompletionContext = GridEventFormat::maxPagesPerEvent;
 static std::atomic<uint8_t> gridTestRequested{0};
@@ -41,7 +46,8 @@ bool GridEventStore::begin()
 {
 	if (mountedGridEventStore.load() == this) mountedGridEventStore.store(nullptr);
 	if (!partition.isEnabled()) return false;
-	if (capture.pages) free(capture.pages);
+	untrackAllocation(capture.pages);
+	free(capture.pages);
 	capture = Capture{};
 	storeMetrics = GridEventStoreMetrics{};
 	if (!completionQueue)
@@ -67,6 +73,8 @@ bool GridEventStore::begin()
 	storeMetrics.nextEventId = nextEventId;
 	storeMetrics.mountReadyMs = millis();
 	if (!prepareStartupWrite()) return false;
+	const bool quietBoot = networkDiagnosticsConsumeQuietBoot();
+	skipStartupCapture = isRecordingPaused() || quietBoot;
 	storeMetrics.writeReadyMs = millis();
 	gridTestRequested = 0;
 	mountedGridEventStore.store(this);
@@ -84,6 +92,7 @@ bool GridEventStore::prepareStartupWrite()
 		if (xQueueReceive(completionQueue, &result, pdMS_TO_TICKS(250)) != pdPASS ||
 			reinterpret_cast<uintptr_t>(result.context) != eraseCompletionContext || !result.success) return false;
 		blockHasData[currentBlock] = false;
+		updateBlockCatalog(currentBlock, 0);
 	}
 	capture = Capture{};
 	return true;
@@ -98,6 +107,7 @@ void GridEventStore::observe(const phaseState& r, const phaseState& s, const pha
 	if (r.state == phaseCondition::unknown || s.state == phaseCondition::unknown ||
 		t.state == phaseCondition::unknown || overall == gridCondition::unknown) return;
 	poll();
+	if (isRecordingPaused()) return;
 	bool testIdle = !capture.active;
 	for (const auto& point : points) testIdle &= !point.active;
 	if (gridTestRequested.load() && testIdle) {
@@ -148,7 +158,8 @@ void GridEventStore::observe(const phaseState& r, const phaseState& s, const pha
 		gridFilter.lastSampleMs = sampleMs;
 		gridFilter.hasSample = true;
 		statesReady = true;
-		startStartupCapture(phases, overall, voltages, meter, settings, sampleMs);
+		if (!skipStartupCapture) startStartupCapture(phases, overall, voltages, meter, settings, sampleMs);
+		skipStartupCapture = false;
 		return;
 	}
 	for (uint8_t index = 0; index < 3; ++index)
@@ -180,6 +191,7 @@ void GridEventStore::startStartupCapture(const phaseState* phases[3], gridCondit
 	// Al recuperar un estado temprano, el anillo ya contiene las lecturas acumuladas durante el montaje NAND.
 	armCapture(candidate, millis());
 	confirmCandidate(candidate, sampleMs, sampleMs);
+	if (capture.active) capture.startupWavePending = true;
 	for (uint8_t index = 0; index < 3; ++index) {
 		Candidate phaseChange = candidate;
 		phaseChange.subject = GridEventFormat::Subject(index);
@@ -206,12 +218,29 @@ void GridEventStore::poll()
 {
 	StoreFormatGuard guard(formatPaused, activeCalls);
 	if (!guard) return;
+	if (isRecordingPaused()) {
+		if (statesReady) {
+			for (auto& candidate : candidates) candidate = Candidate{};
+			for (auto& point : points) point = pointTracker{};
+			memset(currentStartedMs, 0, sizeof(currentStartedMs));
+			neutralState = phaseState{};
+			neutralPreviousVoltage = NAN;
+			gridFilter.abnormalPending = false;
+			statesReady = false;
+		}
+		skipStartupCapture = true;
+		deferredRead = deferredCount = 0;
+		gridTestRequested.store(0);
+	}
 	NandIoResult result;
 	while (completionQueue && xQueueReceive(completionQueue, &result, 0) == pdPASS) {
 		const uintptr_t context = reinterpret_cast<uintptr_t>(result.context);
 		if (context == eraseCompletionContext) {
 			capture.erasePending = false;
-			if (result.success) blockHasData[currentBlock] = false;
+			if (result.success) {
+				blockHasData[currentBlock] = false;
+				updateBlockCatalog(currentBlock, 0);
+			}
 			else {
 				if (!capture.failed) ++storeMetrics.failedEvents;
 				capture.failed = true;
@@ -229,10 +258,12 @@ void GridEventStore::poll()
 		}
 		capture.pageWritten[pageIndex] = true;
 		++storeMetrics.writtenPages;
+		confirmPageWaveRefs(pageIndex);
 		if (pageIndex == 0) {
 			bootTimingEnd(bootPhase::firstEventPage);
 			capture.rootWritten = true;
 			blockHasData[currentBlock] = true;
+			updateBlockCatalog(currentBlock, capture.eventId);
 		}
 	}
 	if (!capture.active) {
@@ -249,6 +280,14 @@ void GridEventStore::poll()
 		for (uint8_t page = 0; page < capture.pageCount; ++page) requestPending |= capture.pagePending[page];
 		if (!requestPending) finishCapture(false);
 		return;
+	}
+	if (capture.startupWavePending && waveCaptureAllows(1U)) {
+		// FAST puede existir antes que Wave. Vincular la primera onda disponible sin mover el origen FAST.
+		const uint64_t nowUs = meterFastTimeUs(millis());
+		if (waveCaptureTrigger(nowUs, true)) {
+			capture.startupWavePending = false;
+			rememberWaveCrossing(nowUs);
+		}
 	}
 	storeMetrics.captureActive = true;
 	storeMetrics.rootPending = capture.rootAssigned && !capture.rootWritten;
@@ -310,14 +349,13 @@ void GridEventStore::recordDroppedStates(uint32_t count)
 	if (capture.active) capture.root.timeStatus |= GridEventFormat::recordsDropped;
 }
 
-// Escanea la NAND para resumir los identificadores disponibles, sin conservar un indice RAM.
+// Copia a catalog los identificadores disponibles sin consultar NAND.
 bool GridEventStore::getCatalog(GridEventCatalog& catalog)
 {
 	StoreFormatGuard guard(formatPaused, activeCalls);
 	if (!guard) { catalog = GridEventCatalog{}; return false; }
-	GridEventIndexEntry ignored;
-	getEntries(0, 0, true, &ignored, 0, catalog);
-	return catalog.eventCount || !catalog.oldestId;
+	snapshotCatalog(catalog);
+	return true;
 }
 
 // Obtiene un fragmento temporal de cabeceras, ordenado desde el ID mas nuevo.
@@ -339,7 +377,7 @@ bool GridEventStore::findEntry(uint32_t eventId, GridEventIndexEntry& entry)
 	if (!guard) return false;
 	if (!eventId || !scanMutex || !xSemaphoreTake(scanMutex, pdMS_TO_TICKS(5000))) return false;
 	GridEventCatalog catalog;
-	const bool found = scanEntries(eventId, eventId, false, &entry, 1, catalog) == 1;
+	const bool found = scanEntries(eventId, eventId, false, &entry, 1, catalog, true) == 1;
 	xSemaphoreGive(scanMutex);
 	return found;
 }
@@ -351,6 +389,8 @@ void GridEventStore::observePhase(uint8_t index, const phaseState& phase, float 
 	const uint8_t current = uint8_t(phase.state);
 	Candidate& candidate = candidates[index];
 	if (current != observedStates[index]) {
+		if (candidate.active && candidate.currentState == current && candidate.startedMs == phase.changedAtMs)
+			requestCandidateWave(candidate, sampleMs, 0);
 		if (!candidate.active || candidate.currentState != current) {
 			candidate = Candidate{};
 			candidate.active = true;
@@ -375,6 +415,7 @@ void GridEventStore::observePhase(uint8_t index, const phaseState& phase, float 
 		Candidate& pending = candidates[index];
 		const uint32_t confirmationMs = phase.pending == phaseCondition::phaseLoss ? settings.lossConfirmMs :
 			phase.pending == phaseCondition::normal ? settings.recoveryConfirmMs : settings.voltageConfirmMs;
+		requestCandidateWave(pending, sampleMs, confirmationMs);
 		if (!capture.active && uint32_t(sampleMs - pending.startedMs) >= std::min(captureArmMs, confirmationMs))
 			armCapture(pending, sampleMs);
 	}
@@ -424,13 +465,14 @@ void GridEventStore::observeNeutral(const meterValues& meter, const gridSettings
 		candidate.currentState = uint8_t(neutralState.pending);
 		candidate.startedMs = neutralState.pendingSinceMs;
 		candidate.startedUs = meterFastTimeUs(candidate.startedMs);
-		waveCaptureTrigger(candidate.startedUs);
 		candidate.previousVoltage = neutralPreviousVoltage;
 		candidate.currentVoltage = volts;
 		snapshotSettings(candidate.settings, settings);
 		candidate.capturePages = settings.capturePages;
 		snapshotMeter(candidate.meter, meter);
 	}
+	if (candidate.active && neutralState.hasSample && (changed || neutralState.pending != neutralState.state))
+		requestCandidateWave(candidate, sampleMs, changed ? 0 : neutralState.pending == phaseCondition::normal ? config.recoveryMs : config.confirmMs);
 	if (changed && candidate.active) {
 		confirmCandidate(candidate, previous == phaseCondition::unknown ? candidate.startedMs : previousStartedMs, sampleMs);
 		candidate = Candidate{};
@@ -467,12 +509,35 @@ void GridEventStore::startCandidate(uint8_t index, const phaseState& phase, floa
 	candidate.currentState = uint8_t(phase.pending);
 	candidate.startedMs = phase.pendingSinceMs;
 	candidate.startedUs = meterFastTimeUs(candidate.startedMs);
-	waveCaptureTrigger(candidate.startedUs);
 	candidate.previousVoltage = observedVoltages[index];
 	candidate.currentVoltage = voltage;
 	snapshotSettings(candidate.settings, settings);
 	candidate.capturePages = settings.capturePages;
 	snapshotMeter(candidate.meter, meter);
+}
+
+// Guarda al calificar el cruce, usando su marca original y no el momento de confirmacion.
+void GridEventStore::requestCandidateWave(Candidate& candidate, uint32_t sampleMs, uint32_t confirmMs)
+{
+	if (candidate.waveRequested || uint32_t(sampleMs - candidate.startedMs) > waveTriggerRetryMs ||
+		!waveTriggerConfirmed(candidate.startedMs, sampleMs, confirmMs)) return;
+	candidate.waveRequested = waveCaptureTrigger(candidate.startedUs, confirmMs == 0);
+}
+
+// Conserva la onda del cruce si existe; candidate y crossingUs identifican el estado y su tiempo original.
+uint64_t GridEventStore::confirmedStateWaveTime(const Candidate& candidate, uint64_t crossingUs) const
+{
+	if (candidate.waveRequested || candidate.sourceFlags) return crossingUs;
+	const uint32_t nowMs = millis();
+	if (uint32_t(nowMs - candidate.startedMs) > waveTriggerRetryMs) {
+		waveFastRef refs[2]{};
+		waveCaptureReferences(&crossingUs, 1, nullptr, 0, refs);
+		if (refs[0].id) return crossingUs;
+		// La prehistoria puede haber girado durante la confirmacion de un estado sostenido.
+		crossingUs = meterFastTimeUs(nowMs);
+	}
+	waveCaptureTrigger(crossingUs, true);
+	return crossingUs;
 }
 
 // Reserva la captura configurada y reconstruye muestras previas y posteriores ya disponibles.
@@ -483,6 +548,7 @@ void GridEventStore::armCapture(const Candidate& candidate, uint32_t sampleMs)
 	capture.pageCount = std::max<uint8_t>(GridEventFormat::minPagesPerEvent,
 		std::min<uint8_t>(GridEventFormat::maxPagesPerEvent, candidate.capturePages));
 	capture.pages = static_cast<uint8_t*>(malloc(size_t(capture.pageCount) * GridEventFormat::pageSize));
+	trackAllocation(capture.pages, size_t(capture.pageCount) * GridEventFormat::pageSize, "fastRead");
 	if (!capture.pages) {
 		++storeMetrics.failedEvents;
 		return;
@@ -494,7 +560,7 @@ void GridEventStore::armCapture(const Candidate& candidate, uint32_t sampleMs)
 	capture.meter = candidate.meter;
 	capture.startedMs = candidate.startedMs;
 	capture.startedUs = candidate.startedUs ? candidate.startedUs : meterFastTimeUs(candidate.startedMs);
-	if (candidate.sourceFlags) waveCaptureTrigger(capture.startedUs);
+	if (candidate.sourceFlags & GridEventFormat::synthetic) waveCaptureTrigger(capture.startedUs);
 	capture.endMs = candidate.startedMs + uint32_t(GridEventFormat::continuationSamples) *
 		uint32_t(capture.pageCount - 1U) * 10U;
 	capture.closeAfterMs = capture.endMs;
@@ -554,6 +620,12 @@ void GridEventStore::confirmCandidate(const Candidate& candidate, uint32_t previ
 		++storeMetrics.acceptedEvents;
 	}
 	else addTransition(candidate, previousStartedMs);
+	const bool startup = candidate.sourceFlags & (GridEventFormat::startupPowerOn | GridEventFormat::startupBrownout | GridEventFormat::startupRecovered);
+	if (!startup && waveCaptureAllows(point ? uint8_t(1U << ((candidate.word >> 10) & 31U)) : 1U)) {
+		const uint64_t crossingUs = candidate.startedUs ? candidate.startedUs : meterFastTimeUs(candidate.startedMs);
+		rememberWaveCrossing(point ? crossingUs : confirmedStateWaveTime(candidate, crossingUs));
+		if (point && candidate.endedUs) rememberWaveCrossing(candidate.endedUs);
+	}
 }
 
 // Incorpora el cambio general derivado de R/S/T; no tiene un unico voltaje asociado.
@@ -654,6 +726,7 @@ void GridEventStore::observeEvents(const meterValues& meter, const gridSettings&
 	StoreFormatGuard guard(formatPaused, activeCalls);
 	if (!guard || !statesReady) return;
 	poll();
+	if (isRecordingPaused()) return;
 	eventCaptureConfig config;
 	meterGetEventCaptureConfig(config);
 	const phaseValues* phases[] = { &meter.phaseR, &meter.phaseS, &meter.phaseT, &meter.neutral };
@@ -683,6 +756,7 @@ void GridEventStore::observePoint(uint8_t index, bool active, float value, const
 			if (point.sustained && index >= 6) {
 				Candidate end = point.origin;
 				end.startedMs = ended;
+				end.startedUs = meterFastTimeUs(ended);
 				end.word = GridEventFormat::packCurrentState(GridEventFormat::Subject(phase), false);
 				end.previousVoltage = point.extremeValue;
 				end.currentVoltage = phases[phase]->FastIrms;
@@ -742,6 +816,7 @@ void GridEventStore::finishPoint(uint8_t index, uint32_t endedMs, bool limited)
 {
 	pointTracker& point = points[index];
 	point.captured = false;
+	const uint64_t endedUs = limited ? 0 : meterFastTimeUs(endedMs);
 	limited |= point.clipped || uint32_t(endedMs - point.startedMs) > eventPointLimitMs();
 	const auto type = index < 3 ? GridEventFormat::pointType::dip :
 		index < 6 ? GridEventFormat::pointType::swell : GridEventFormat::pointType::overCurrent;
@@ -750,6 +825,7 @@ void GridEventStore::finishPoint(uint8_t index, uint32_t endedMs, bool limited)
 	const uint32_t duration = encodeDuration10Ms(point.startedMs, endedMs);
 	Candidate candidate = point.origin;
 	candidate.word = word; candidate.duration10Ms = duration;
+	candidate.endedUs = endedUs;
 	candidate.currentVoltage = point.extremeValue;
 	confirmCandidate(candidate, point.startedMs, millis());
 	if (limited) ++storeMetrics.limitedPoints;
@@ -844,11 +920,6 @@ void GridEventStore::prepareRootPage()
 	memcpy(capture.pages, &capture.root, sizeof(capture.root));
 	memcpy(capture.pages + sizeof(capture.root), &capture.settings, sizeof(capture.settings));
 	memcpy(capture.pages + sizeof(capture.root) + sizeof(capture.settings), &capture.meter, sizeof(capture.meter));
-	const size_t bodySize = sizeof(capture.settings) + sizeof(capture.meter) +
-		size_t(capture.rootSampleCount) * sizeof(fastRMSData_t);
-	const uint16_t bodyCrc = GridEventFormat::crc16(capture.pages + sizeof(capture.root), bodySize);
-	const size_t crcOffset = GridEventFormat::rootSampleOffset + size_t(capture.rootSampleCount) * sizeof(fastRMSData_t);
-	memcpy(capture.pages + crcOffset, &bodyCrc, sizeof(bodyCrc));
 }
 
 // Ordena transiciones y prepara todas las paginas posteriores con CRC independiente.
@@ -871,11 +942,76 @@ void GridEventStore::prepareContinuationPages()
 		memcpy(pageData, &header, sizeof(header));
 		if (count) memcpy(pageData + sizeof(header), capture.transitions + first,
 			size_t(count) * sizeof(GridEventFormat::Transition));
-		const size_t usedBytes = GridEventFormat::continuationSampleOffset +
-			size_t(capture.continuationSampleCount[page]) * sizeof(fastRMSData_t);
-		header.pageCrc16 = GridEventFormat::crc16(pageData, usedBytes);
-		memcpy(pageData, &header, sizeof(header));
 	}
+}
+
+// Retiene el primer cruce y los mas recientes; us es el tiempo monotono de la transicion.
+void GridEventStore::rememberWaveCrossing(uint64_t us)
+{
+	if (!us) return;
+	for (uint8_t i = 0; i < capture.waveCrossingCount; ++i)
+		if (capture.waveCrossings[i] == us) return;
+	if (capture.waveCrossingCount == sizeof(capture.waveCrossings) / sizeof(capture.waveCrossings[0])) {
+		for (uint8_t i = 1; i + 1 < capture.waveCrossingCount; ++i)
+			capture.waveCrossings[i] = capture.waveCrossings[i + 1];
+		--capture.waveCrossingCount;
+	}
+	capture.waveCrossings[capture.waveCrossingCount++] = us;
+}
+
+// Calcula el inicio de la extension despues de las muestras de index.
+size_t GridEventStore::waveRefOffset(uint8_t index) const
+{
+	return index ? GridEventFormat::continuationSampleOffset + size_t(capture.continuationSampleCount[index - 1]) * sizeof(fastRMSData_t)
+		: GridEventFormat::rootSampleOffset + size_t(capture.rootSampleCount) * sizeof(fastRMSData_t);
+}
+
+// Avisa a Wave que las referencias de index ya sobrevivirian a un reinicio.
+void GridEventStore::confirmPageWaveRefs(uint8_t index)
+{
+	GridEventFormat::WaveRefs linked;
+	memcpy(&linked, capture.pages + size_t(index) * GridEventFormat::pageSize + waveRefOffset(index), sizeof(linked));
+	uint64_t fastEpoch = 0, waveEpoch = 0;
+	if (!linked.epoch || !storageManager.getEventCacheEpochs(fastEpoch, waveEpoch) || waveEpoch != linked.epoch) return;
+	const uint64_t unixUs = uint64_t(capture.root.unixSeconds) * 1000000ULL + capture.root.fraction100Us * 100ULL;
+	for (const auto& ref : linked.refs) if (ref.id)
+		waveCaptureConfirmRef(ref.id, capture.eventId, capture.rootStartedUs, unixUs);
+}
+
+// Reune hasta dos referencias para una pagina, sin repetir enlaces de paginas anteriores.
+GridEventFormat::WaveRefs GridEventStore::collectWaveRefs()
+{
+	GridEventFormat::WaveRefs result{};
+	if (!capture.waveCrossingCount || capture.waveIdCount == GridEventFormat::maxWaveRefs) return result;
+	uint64_t fastEpoch = 0, waveEpoch = 0, checkedEpoch = 0;
+	if (!storageManager.getEventCacheEpochs(fastEpoch, waveEpoch)) return result;
+	waveFastRef refs[2];
+	waveCaptureReferences(capture.waveCrossings, capture.waveCrossingCount, capture.waveIds, capture.waveIdCount, refs);
+	if (!storageManager.getEventCacheEpochs(fastEpoch, checkedEpoch) || checkedEpoch != waveEpoch) return result;
+	for (uint8_t i = 0; i < 2; ++i) {
+		if (!refs[i].id) continue;
+		if (GridEventFormat::encodeWaveRef(result.refs[i], refs[i].id,
+			int64_t(refs[i].firstUs) - int64_t(capture.rootStartedUs), refs[i].previousId != 0)) result.epoch = waveEpoch;
+	}
+	return result;
+}
+
+// Revisa crossingUs contra los IDs ya escritos y links de la ultima pagina.
+bool GridEventStore::waveLinkMissing(uint64_t crossingUs, const GridEventFormat::WaveRefs& links) const
+{
+	waveFastRef matches[2]{};
+	waveCaptureReferences(&crossingUs, 1, nullptr, 0, matches);
+	if (!matches[0].id) return true;
+	const uint64_t end = matches[0].endUs ? matches[0].endUs : matches[0].firstUs +
+		waveEventFormat::dataPages * waveEventFormat::pageUs;
+	if (!matches[1].id && waveEventFormat::needsContinuation(crossingUs, end)) return true;
+	for (const auto& match : matches) if (match.id) {
+		bool saved = false;
+		for (uint8_t i = 0; i < capture.waveIdCount; ++i) saved |= capture.waveIds[i] == match.id;
+		for (const auto& ref : links.refs) saved |= ref.id == match.id;
+		if (!saved) return true;
+	}
+	return false;
 }
 
 // Encola una pagina del evento actual conservando el buffer hasta su finalizacion.
@@ -884,8 +1020,40 @@ bool GridEventStore::submitPage(uint8_t pageIndex)
 	if (pageIndex >= capture.pageCount || capture.pagePending[pageIndex] || capture.pageWritten[pageIndex]) return true;
 	const uint8_t page = currentPage + pageIndex;
 	uint8_t* pageData = capture.pages + size_t(pageIndex) * GridEventFormat::pageSize;
+	const auto links = collectWaveRefs();
+	const size_t offset = waveRefOffset(pageIndex);
+	if (pageIndex && pageIndex + 1U == capture.pageCount && !capture.waveLateLookup) {
+		bool unresolved = false;
+		for (uint8_t i = 0; i < capture.waveCrossingCount; ++i) unresolved |= waveLinkMissing(capture.waveCrossings[i], links);
+		if (unresolved) {
+			const uint32_t now = millis();
+			if (!capture.waveLinkWaiting) { capture.waveLinkWaiting = true; capture.waveLinkWaitMs = now; }
+			if (waveLinkGraceActive(capture.waveLinkWaitMs, now, deferredCount != 0)) return false;
+			capture.waveLateLookup = true;
+			const uint64_t unixUs = uint64_t(capture.root.unixSeconds) * 1000000ULL + capture.root.fraction100Us * 100ULL;
+			for (uint8_t i = 0; i < capture.waveCrossingCount; ++i) {
+				const uint64_t us = capture.waveCrossings[i];
+				if (waveLinkMissing(us, links) && waveCaptureConfirmCrossing(us, capture.eventId, capture.rootStartedUs, unixUs))
+					++storeMetrics.lateWaveRefs;
+			}
+		}
+	}
+	memcpy(pageData + offset, &links, sizeof(links));
+	const size_t end = offset + sizeof(links);
+	if (pageIndex) {
+		if (pageIndex + 1U == capture.pageCount && capture.waveLateLookup)
+			pageData[offsetof(GridEventFormat::ContinuationHeader, transitionCount)] |= GridEventFormat::lateWaveLookup;
+		const size_t crcAt = offsetof(GridEventFormat::ContinuationHeader, pageCrc16);
+		memset(pageData + crcAt, 0, sizeof(uint16_t));
+		const uint16_t crc = GridEventFormat::crc16(pageData, end);
+		memcpy(pageData + crcAt, &crc, sizeof(crc));
+	} else {
+		const uint16_t crc = GridEventFormat::crc16(pageData + sizeof(capture.root), end - sizeof(capture.root));
+		memcpy(pageData + end, &crc, sizeof(crc));
+	}
 	if (!partition.submitProgramPage(currentBlock, page, pageData, GridEventFormat::pageSize,
 		StoragePriority::medium, completionQueue, capture.eventId, reinterpret_cast<void*>(uintptr_t(pageIndex)))) return false;
+	for (const auto& ref : links.refs) if (ref.id) capture.waveIds[capture.waveIdCount++] = ref.id;
 	capture.pagePending[pageIndex] = true;
 	return true;
 }
@@ -934,17 +1102,6 @@ void GridEventStore::finishCapture(bool success)
 {
 	limitPoints();
 	if (success && capture.rootAssigned) {
-		// Convierte word en una mascara: bit 0 estados, bits 1/2/3 DIP/swell/corriente.
-		auto eventBit = [](uint16_t word) -> uint8_t {
-			return GridEventFormat::isPointEvent(word) ? uint8_t(1U << ((word >> 10) & 31U)) : 1U;
-		};
-		uint8_t eventMask = eventBit(capture.root.subjectAndStates);
-		for (uint8_t page = 0; page + 1 < capture.pageCount; ++page)
-			for (uint8_t index = 0; index < capture.transitionCountPerPage[page]; ++index)
-				eventMask |= eventBit(capture.transitions[page * GridEventFormat::transitionsPerPage + index].subjectAndStates);
-		waveCaptureConfirm(capture.eventId, capture.startedUs, capture.startedUs +
-			uint64_t(uint32_t(capture.closeAfterMs - capture.startedMs)) * 1000ULL, capture.rootStartedUs,
-			uint64_t(capture.root.unixSeconds) * 1000000ULL + capture.root.fraction100Us * 100ULL, eventMask);
 		nextEventId = capture.eventId + 1U;
 		currentPage += capture.pageCount;
 		if (currentPage >= WinbondSpiNand::pagesPerBlock) {
@@ -962,6 +1119,7 @@ void GridEventStore::finishCapture(bool success)
 		currentBlock = partition.nextUsableBlock(currentBlock);
 		if (currentBlock == NandPartition::invalidBlock) currentBlock = 0;
 	}
+	untrackAllocation(capture.pages);
 	free(capture.pages);
 	capture = Capture{};
 	storeMetrics.captureActive = false;
@@ -977,12 +1135,14 @@ bool GridEventStore::recoverCursor()
 	// Durante el formato, la vista publica sigue bloqueada; el propietario puede recuperar el cursor.
 	if (!partition.isEnabled() || info.blockCount > 64) return false;
 	memset(blockHasData, 0, sizeof(blockHasData));
+	for (auto& block : blockCatalog) block = GridEventCatalog{};
 	bool found = false;
 	uint32_t latestId = 0;
 	uint16_t latestBlock = 0;
 	uint8_t latestPage = 0;
 	uint8_t latestPageCount = 0;
 	storeMetrics.recoveredEvents = 0;
+	storeMetrics.fastV4AtBoot = storeMetrics.fastV5AtBoot = 0;
 	for (uint16_t block = 0; block < info.blockCount; ++block) {
 		if (!partition.isUsableBlock(block)) continue;
 		for (uint8_t page = 0; page < WinbondSpiNand::pagesPerBlock;) {
@@ -992,7 +1152,10 @@ bool GridEventStore::recoverCursor()
 			if (erased) break;
 			if (!erased) blockHasData[block] = true;
 			if (valid) {
+				updateBlockCatalog(block, header.eventId);
 				++storeMetrics.recoveredEvents;
+				if (header.formatVersion == GridEventFormat::legacyVersion) ++storeMetrics.fastV4AtBoot;
+				else ++storeMetrics.fastV5AtBoot;
 				if (!found || isNewerEventId(header.eventId, latestId)) {
 					found = true;
 					latestId = header.eventId;
@@ -1040,15 +1203,55 @@ bool GridEventStore::recoverCursor()
 }
 
 // Recorre cabeceras NAND y conserva solo el tramo temporal solicitado para una consulta web.
-uint8_t GridEventStore::scanEntries(uint32_t fromId, uint32_t toId, bool last, GridEventIndexEntry* entries,
-	uint8_t maxEntries, GridEventCatalog& catalog)
+void GridEventStore::updateBlockCatalog(uint16_t block, uint32_t id)
+{
+	portENTER_CRITICAL(&catalogMux);
+	auto& summary = blockCatalog[block];
+	if (!id) summary = GridEventCatalog{};
+	else {
+		if (!summary.eventCount || isNewerEventId(summary.oldestId, id)) summary.oldestId = id;
+		if (!summary.eventCount || isNewerEventId(id, summary.newestId)) summary.newestId = id;
+		++summary.eventCount;
+	}
+	portEXIT_CRITICAL(&catalogMux);
+}
+
+uint16_t GridEventStore::snapshotCatalog(GridEventCatalog& catalog)
 {
 	catalog = GridEventCatalog{};
+	uint16_t newestBlock = 0;
+	portENTER_CRITICAL(&catalogMux);
+	for (uint16_t block = 0; block < 64; ++block) {
+		const auto& summary = blockCatalog[block];
+		if (!summary.eventCount) continue;
+		if (!catalog.eventCount || isNewerEventId(catalog.oldestId, summary.oldestId)) catalog.oldestId = summary.oldestId;
+		if (!catalog.eventCount || isNewerEventId(summary.newestId, catalog.newestId)) {
+			catalog.newestId = summary.newestId;
+			newestBlock = block;
+		}
+		catalog.eventCount += summary.eventCount;
+	}
+	portEXIT_CRITICAL(&catalogMux);
+	return newestBlock;
+}
+
+uint8_t GridEventStore::scanEntries(uint32_t fromId, uint32_t toId, bool last, GridEventIndexEntry* entries,
+	uint8_t maxEntries, GridEventCatalog& catalog, bool stopAtMatch)
+{
+	const uint16_t newestBlock = snapshotCatalog(catalog);
 	NandPartitionInfo info;
 	partition.getInfo(info);
-	if (!info.enabled) return 0;
+	if (!info.enabled || !catalog.eventCount || !maxEntries) return 0;
 	uint8_t count = 0;
-	for (uint16_t block = 0; block < info.blockCount; ++block) {
+	for (uint16_t step = 0; step < info.blockCount; ++step) {
+		const uint16_t block = (newestBlock + info.blockCount - step) % info.blockCount;
+		portENTER_CRITICAL(&catalogMux);
+		const GridEventCatalog summary = blockCatalog[block];
+		portEXIT_CRITICAL(&catalogMux);
+		if (!summary.eventCount) continue;
+		if (!last && summary.oldestId <= summary.newestId &&
+			(summary.newestId < fromId || summary.oldestId > toId)) continue;
+		if (count == maxEntries && !isNewerEventId(summary.newestId, entries[count - 1].header.eventId)) continue;
 		if (!partition.isUsableBlock(block)) continue;
 		for (uint8_t page = 0; page < WinbondSpiNand::pagesPerBlock;) {
 			GridEventFormat::ListHeader header;
@@ -1056,9 +1259,6 @@ uint8_t GridEventStore::scanEntries(uint32_t fromId, uint32_t toId, bool last, G
 			if (!readHeader(block, page, header, valid, erased)) return count;
 			if (erased) break;
 			if (!valid) { ++page; continue; }
-			++catalog.eventCount;
-			if (!catalog.oldestId || isNewerEventId(catalog.oldestId, header.eventId)) catalog.oldestId = header.eventId;
-			if (!catalog.newestId || isNewerEventId(header.eventId, catalog.newestId)) catalog.newestId = header.eventId;
 			const bool selected = last || (header.eventId >= fromId && header.eventId <= toId);
 			if (selected && entries && maxEntries) {
 				uint8_t position = 0;
@@ -1070,6 +1270,7 @@ uint8_t GridEventStore::scanEntries(uint32_t fromId, uint32_t toId, bool last, G
 					entries[position].page = page;
 					entries[position].header = header;
 					if (count < maxEntries) ++count;
+					if (stopAtMatch) return count;
 				}
 			}
 			page += header.pageCount;
@@ -1090,9 +1291,9 @@ bool GridEventStore::readHeader(uint16_t block, uint8_t page, GridEventFormat::L
 	erased = true;
 	for (uint8_t byte : headerBuffer) if (byte != 0xFF) { erased = false; break; }
 	memcpy(&header, headerBuffer, sizeof(header));
-	valid = !erased && header.formatVersion == GridEventFormat::version && header.eventId &&
+	valid = !erased && (header.formatVersion == GridEventFormat::version || header.formatVersion == GridEventFormat::legacyVersion) && header.eventId &&
 		(header.timeStatus & GridEventFormat::packedFastRms) &&
-		header.sampleCount <= GridEventFormat::preTriggerSamples &&
+		header.sampleCount <= (header.formatVersion == GridEventFormat::legacyVersion ? 113 : GridEventFormat::preTriggerSamples) &&
 		header.pageCount >= GridEventFormat::minPagesPerEvent &&
 		header.pageCount <= GridEventFormat::maxPagesPerEvent &&
 		uint16_t(page) + header.pageCount <= WinbondSpiNand::pagesPerBlock &&
@@ -1175,7 +1376,7 @@ void gridEventStoreObserveEvents(const meterValues& meter, const gridSettings& s
 // Marca una captura artificial que sera creada por MeterTask en su siguiente ciclo.
 bool gridEventStoreRequestTest(uint8_t type)
 {
-	if (!mountedGridEventStore.load() || type < 1 || type > 5) return false;
+	if (isRecordingPaused() || !mountedGridEventStore.load() || type < 1 || type > 5) return false;
 	uint8_t expected = 0;
 	return gridTestRequested.compare_exchange_strong(expected, type);
 }

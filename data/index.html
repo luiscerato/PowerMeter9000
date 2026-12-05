@@ -45,7 +45,7 @@
         </div>
 <script>
 const bootStyles = ["lib/bootstrap.min.css","lib/jquery.simplegauge.css","style.css"];
-const bootScripts = ["lib/jquery-3.6.4.min.js","lib/bootstrap.bundle.min.js","lib/jquery.simplegauge.js","lib/canvasjs.min.js","board.js","chart_tooltips.js","app_appearance.js","scope.js","scope_fft_vendor.js","scope_fft.js","logs_ui.js","index.js","network_settings.js","history_ui.js","history_cache.js","grid_events_ui.js","event_history_period.js","event_history.js","capture_cache.js","event_history_preview.js","event_statistics.js","wave_events_ui.js","scope_ui.js","script.js"];
+const bootScripts = ["lib/jquery-3.6.4.min.js","lib/bootstrap.bundle.min.js","lib/jquery.simplegauge.js","lib/canvasjs.min.js","board.js","device_data_reads.js","chart_tooltips.js","material_icons.js","app_appearance.js","scope.js","scope_fft_vendor.js","scope_fft.js","logs_ui.js","index.js","network_settings.js","history_ui.js","history_cache.js","grid_events_ui.js","event_history_period.js","event_history.js","capture_cache.js","grid_debug_viewer.js","event_history_preview.js","event_statistics.js","wave_events_ui.js","wave_catalog_ui.js","scope_ui.js","home_ui.js","consumption_data.js","consumption_ui.js","script.js"];
 // Cambiar esta version cuando cambien las librerias o su formato de distribucion.
 const bootLibraryBuild = "vendor-2";
 let bootLoaded = 0;
@@ -106,6 +106,7 @@ async function bootApp() {
     try {
         for (const path of bootStyles) await loadStyle(path);
         for (const path of bootScripts) await loadScript(path);
+        document.body.append(document.getElementById("materialIconSprite"));
         bootLog("Aplicacion cargada.");
         document.getElementById("appRoot").style.display = "";
         document.getElementById("bootLoader").style.display = "none";
@@ -128,54 +129,41 @@ bootApp();
                 <span><span class="powerBrandName">POWER<br>METER</span><span class="powerBrandModel">ADE9000</span></span>
             </a>
             <button id="sidebarToggle" class="btn btn-sm btn-outline-secondary sidebarToggle" type="button" aria-label="Contraer menú" aria-expanded="true" title="Contraer menú">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v2H3zm0 6h18v2H3zm0 6h18v2H3zM7 8l-4 4 4 4v-3h5v-2H7z"/></svg>
+                <svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-chevron_left"></use></svg>
             </button>
         </div>
         <span id="mobilePageTitle" class="mobilePageTitle" aria-hidden="true"></span>
         <form class="d-flex align-items-center d-none p-1" style="height: 30px" role="search" id="navServerIP">
             <input class="form-control form-control-sm me-2" type="text" placeholder="IP de la placa ESP32" value="192.168.1.0" id="inputBoardURL" aria-label="IP de la placa" required />
-            <button class="btn btn-sm btn-outline-light p-1" type="button" id="btnReloadIP">↻</button>
+            <button class="btn btn-sm btn-outline-light materialIconButton" type="button" id="btnReloadIP" title="Recargar dirección" aria-label="Recargar dirección"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-autorenew"></use></svg></button>
         </form>
-        <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNavAltMarkup" aria-controls="navbarNavAltMarkup" aria-expanded="false" aria-label="Abrir navegación">
-            <span class="navbar-toggler-icon"></span>
+        <button class="navbar-toggler materialIconButton" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNavAltMarkup" aria-controls="navbarNavAltMarkup" aria-expanded="false" aria-label="Abrir navegación">
+            <svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-menu"></use></svg>
         </button>
         <div class="collapse navbar-collapse" id="navbarNavAltMarkup">
             <div class="navbar-nav w-100">
-                <a class="nav-link app-page-link" href="#home" id="navindex" data-page="home" title="Resumen"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3zm2 1V19h2v-6h10v6h2v-7.5l-7-5.83z"/></svg><span class="navLabel">Resumen</span></a>
-                <a class="nav-link app-page-link" href="#allMeasures" id="allMeasures-tab" data-page="allMeasures" title="Mediciones"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h3V9H4zm6 0h4V4h-4zm7 0h3v-7h-3z"/></svg><span class="navLabel">Mediciones</span></a>
-                <a class="nav-link app-page-link" href="#history" id="history-tab" data-page="history" title="Histórico"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3a9 9 0 1 1-8.94 10h2.02A7 7 0 1 0 8 7.1L11 10H4V3l2.58 2.58A8.96 8.96 0 0 1 13 3m-1 5h2v4.2l3 1.8-1 1.7-4-2.4z"/></svg><span class="navLabel">Histórico</span></a>
-				<a class="nav-link app-page-link" href="#logs" id="logs-tab" data-page="logs" title="Logs"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zm2 2v12h12V6zm2 2h8v2H8zm0 4h8v2H8z"/><path d="M9 9h1v1H9zm0 4h1v1H9z"/></svg><span class="navLabel">Logs</span></a>
-				<a class="nav-link app-page-link" href="#gridEvents" id="gridEvents-tab" data-page="gridEvents" title="Eventos"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a2 2 0 0 0-2 2c0 .74.4 1.38 1 1.72v2.34L6 10.8a2 2 0 1 0 1 1.73l5-2.74 5 2.74a2 2 0 1 0 1-1.73l-5-2.74V5.72A2 2 0 0 0 12 2M4 16a2 2 0 1 0 2 2c0-.27-.05-.52-.15-.75L12 13.9l6.15 3.35A2 2 0 1 0 19 16l-7-3.8z"/></svg><span class="navLabel">Eventos</span></a>
-                <a class="nav-link app-page-link" href="#eventHistory" id="eventHistory-tab" data-page="eventHistory" title="Historial"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h2v16H3zm4 2h14v3H7zm0 5h8v3H7zm0 5h11v3H7z"/></svg><span class="navLabel">Historial</span></a>
-                <a class="nav-link app-page-link" href="#scopePage" id="navscope" data-page="scopePage" title="Osciloscopio"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3zm2 2v12h14V6zm1 7h2l2-5 3 8 2-5h2v2h-1l-2 5h-2l-2.5-6.6-1.5 3.6H6z"/></svg><span class="navLabel">Osciloscopio</span></a>
-                <a class="nav-link app-page-link" href="#settings" id="settings-tab" data-page="settings" title="Configuración"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="m19.4 13 .1-1-.1-1 2-1.6-2-3.5-2.4 1a8 8 0 0 0-1.7-1L15 3h-4l-.4 2.9a8 8 0 0 0-1.7 1l-2.4-1-2 3.5 2 1.6-.1 1 .1 1-2 1.6 2 3.5 2.4-1a8 8 0 0 0 1.7 1L11 22h4l.4-2.9a8 8 0 0 0 1.7-1l2.4 1 2-3.5zM13 16a4 4 0 1 1 0-8 4 4 0 0 1 0 8"/></svg><span class="navLabel">Configuración</span></a>
+                <a class="nav-link app-page-link" href="#home" id="navindex" data-page="home" title="Resumen"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-home"></use></svg><span class="navLabel">Resumen</span></a>
+                <a class="nav-link app-page-link" href="#allMeasures" id="allMeasures-tab" data-page="allMeasures" title="Mediciones"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-bar_chart"></use></svg><span class="navLabel">Mediciones</span></a>
+                <a class="nav-link app-page-link" href="#history" id="history-tab" data-page="history" title="Histórico"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-history"></use></svg><span class="navLabel">Histórico</span></a>
+                <a class="nav-link app-page-link" href="#consumption" id="consumption-tab" data-page="consumption" title="Consumo"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-bar_chart"></use></svg><span class="navLabel">Consumo</span></a>
+				<a class="nav-link app-page-link" href="#logs" id="logs-tab" data-page="logs" title="Logs"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-article"></use></svg><span class="navLabel">Logs</span></a>
+				<a class="nav-link app-page-link" href="#gridEvents" id="gridEvents-tab" data-page="gridEvents" title="Eventos"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-warning"></use></svg><span class="navLabel">Eventos</span></a>
+                <a class="nav-link app-page-link" href="#waveCatalog" id="waveCatalog-tab" data-page="waveCatalog" title="Oscilografías"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-show_chart"></use></svg><span class="navLabel">Oscilografías</span></a>
+                <a class="nav-link app-page-link" href="#eventHistory" id="eventHistory-tab" data-page="eventHistory" title="Historial"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-list"></use></svg><span class="navLabel">Historial</span></a>
+                <a class="nav-link app-page-link" href="#scopePage" id="navscope" data-page="scopePage" title="Osciloscopio"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-equalizer"></use></svg><span class="navLabel">Osciloscopio</span></a>
+                <a class="nav-link app-page-link" href="#settings" id="settings-tab" data-page="settings" title="Configuración"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-settings"></use></svg><span class="navLabel">Configuración</span></a>
             </div>
         </div>
     </div>
 </nav></div>
 
         <main id="mainContent">
-            <header class="pageHeading"><h1 id="pageTitle">Resumen</h1><span class="text-muted small">Power Meter ADE9000</span></header>
+            <header class="pageHeading"><h1 id="pageTitle">Power Meter</h1><span class="text-muted small" id="pageDeviceLabel">ADE9000</span></header>
         <div id="meterPage" class="appPage container-fluid">
             <div class="tab-content" id="mainViews">
                 <div class="tab-pane active" id="home" role="region" aria-labelledby="navindex">
-                    <div class="row">
-                        <div class="col mt-2 mb-2">
-                            <div class="meterGaugeGrid">
-                                <section class="meterGaugeItem"><h3>Voltaje</h3><div id="gaugeVoltaje" class="gauge meter"></div></section>
-                                <section class="meterGaugeItem"><h3>Voltaje fases</h3><div id="gaugeVoltajeF" class="gauge meter"></div></section>
-                                <section class="meterGaugeItem"><h3>Corriente</h3><div id="gaugeCorriente" class="gauge meter"></div></section>
-                                <section class="meterGaugeItem"><h3>Potencia total</h3><div id="gaugePotencia" class="gauge meter"></div></section>
-                            </div>
-                        </div>
-                    </div>
-
-                    <section class="gridStatusGrid px-2 py-2" aria-label="Estado de la red y las fases" aria-live="polite">
-                        <div id="gridStatusCard_overall" class="gridStatusCard" data-state="unknown">
-                            <div class="gridStatusTop"><span class="gridStatusLabel">Red</span><span id="gridState_overall" class="gridStatusValue text-muted">Sin datos</span></div>
-                            <div id="gridStateAge_overall" class="gridStatusAge text-muted"></div>
-                            <div class="gridStatusMetric"><span>Neutro-tierra RMS</span><strong class="meter vrmsN">—</strong></div>
-                        </div>
+                    <div class="homeNetwork px-2"><span>Estado de red</span><strong id="gridState_overall" class="text-muted">Sin datos</strong><small id="gridStateAge_overall" class="text-muted"></small></div>
+                    <section class="gridStatusGrid px-2 py-2" aria-label="Mediciones por fase y neutro">
                         <div id="gridStatusCard_r" class="gridStatusCard" data-state="unknown">
                             <div class="gridStatusTop"><span class="gridStatusLabel phaseRText">Fase R</span><span id="gridState_r" class="gridStatusValue text-muted">Sin datos</span></div>
                             <div id="gridStateAge_r" class="gridStatusAge text-muted"></div>
@@ -191,7 +179,123 @@ bootApp();
                             <div id="gridStateAge_t" class="gridStatusAge text-muted"></div>
                             <div class="gridStatusMetrics"><div class="gridStatusMetric"><span>Tensión RMS</span><strong id="gridVoltage_t">—</strong></div><div class="gridStatusMetric"><span>Corriente RMS</span><strong id="gridCurrent_t">—</strong></div></div>
                         </div>
+                        <div id="gridStatusCard_n" class="gridStatusCard">
+                            <div class="gridStatusTop"><span class="gridStatusLabel phaseNText">Neutro</span></div>
+                            <div class="gridStatusAge"></div>
+                            <div class="gridStatusMetrics"><div class="gridStatusMetric"><span>Neutro–tierra RMS</span><strong class="meter vrmsN">—</strong></div><div class="gridStatusMetric"><span>Corriente RMS</span><strong class="meter irmsN">—</strong></div></div>
+                        </div>
                     </section>
+                    <svg id="materialIconSprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+                        <defs>
+                            <symbol id="access-measures" viewBox="0 0 240 126">
+                                <rect x="27" y="9" width="187" height="97" rx="8" fill="currentColor" fill-opacity=".11" />
+                                <path d="M28 30h185M28 52h185M28 74h185M78 9v97m49-97v97m44-97v97" opacity=".45"/>
+                                <path d="M39 20h24m27 0h21m27 0h17m27 0h20M88 42h23m26 0h18m25 0h21M86 63h26m27 0h18m25 0h17M41 42h15m-15 21h15m-15 22h17"/>
+                                <path d="M89 85h21m30 0h14m29 0h17" opacity=".6"/>
+                            </symbol>
+                            <symbol id="access-event-history" viewBox="0 0 240 126">
+                                <path d="M21 20h198M21 45h198M21 70h198M21 95h198M38 10v94m43-94v94m39-94v94m39-94v94m43-94v94" opacity=".26"/>
+                                <path d="M94 12h45v90H94z" fill="currentColor" fill-opacity=".15" stroke="none"/>
+                                <path d="M20 37h65l9 36h38l8-35h80M20 64h75l12 15h30l18-15h65"/>
+                                <path d="M105 12v82m34-82v82m30-82v82" stroke-dasharray="3 5" opacity=".73"/>
+                                <circle cx="139" cy="38" r="4" fill="currentColor"/>
+                            </symbol>
+                            <symbol id="access-history" viewBox="0 0 240 126">
+                                <path d="M23 14v83h193M23 32h193M23 54h193M23 76h193M70 14v83m47-83v83m47-83v83m47-83v83" opacity=".32"/>
+                                <path d="M24 74l29-15 28 5 24-31 24 10 31-18 28 7 27-17v82H24z" fill="currentColor" fill-opacity=".16" stroke="none"/>
+                                <path d="M24 74l29-15 28 5 24-31 24 10 31-18 28 7 27-17M24 84l29-6 28 5 24-14 24 4 31-12 28 5 27-9" />
+                                <circle cx="105" cy="33" r="4" fill="currentColor"/><circle cx="160" cy="25" r="4" fill="currentColor"/>
+                            </symbol>
+                            <symbol id="access-quality" viewBox="0 0 240 126">
+                                <path d="M22 14v80h196M22 27h196M22 48h196M22 70h196" opacity=".3"/>
+                                <path d="M42 92V19m24 73V67m24 25V47m24 45V75m24 17V61m24 31V80m24 12V69m24 23V84" stroke-width="9"/>
+                                <path d="M35 19h14M83 47h14m34 14h14m34 8h14" stroke-width="3"/>
+                            </symbol>
+                            <symbol id="access-scope" viewBox="0 0 240 126">
+                                <rect x="16" y="13" width="208" height="83" rx="10" fill="currentColor" fill-opacity=".08"/>
+                                <path d="M33 34h174M33 55h174M33 76h174M72 20v69m47-69v69m47-69v69" opacity=".34"/>
+                                <path d="M32 55h14c9 0 10-29 24-29 15 0 17 58 33 58 15 0 19-58 34-58 14 0 17 58 33 58 15 0 17-29 29-29h8" stroke-width="3"/>
+                                <path d="M121 20v69" stroke-dasharray="2 5" opacity=".7"/>
+                            </symbol>
+                            <symbol id="access-events" viewBox="0 0 240 126">
+                                <path d="M55 14v83" opacity=".65"/>
+                                <circle cx="55" cy="23" r="6" fill="currentColor"/><circle cx="55" cy="47" r="6"/><circle cx="55" cy="71" r="6" fill="currentColor"/><circle cx="55" cy="95" r="6"/>
+                                <path d="M78 23h78m-78 24h53m-53 24h90m-90 24h54" stroke-width="4"/>
+                                <path d="M170 23h24m-39 24h39m-11 24h11m-39 24h39" opacity=".55"/>
+                            </symbol>
+                            <symbol id="access-wave" viewBox="0 0 240 126">
+                                <path d="M19 25h202M19 54h202M19 83h202M58 15v84m40-84v84m44-84v84m40-84v84" opacity=".27"/>
+                                <path d="M17 56h22l11-16 9 28 13-24 12 14h12l10-36 11 62 10-60 9 52 12-34 13 18 8-9 9 5h44" stroke-width="3"/>
+                                <path d="M19 77c20-18 43-25 61-19s28 28 47 25 32-28 53-30 28 11 42 20" opacity=".52"/>
+                                <path d="M107 15v84" stroke-dasharray="3 4" opacity=".7"/>
+                            </symbol>
+                            <symbol id="access-settings" viewBox="0 0 240 126">
+                                <path d="M35 25h170M35 50h170M35 75h170M35 100h170" opacity=".5"/>
+                                <path d="M35 25h60m-60 25h111M35 75h39m-39 25h132"/>
+                                <circle cx="95" cy="25" r="8" fill="currentColor"/><circle cx="146" cy="50" r="8" fill="currentColor"/>
+                                <circle cx="74" cy="75" r="8" fill="currentColor"/><circle cx="167" cy="100" r="8" fill="currentColor"/>
+                            </symbol>
+                            <!-- Google Material Icons SVG paths, Apache-2.0: google/material-design-icons. -->
+                            <symbol id="mi-menu" viewBox="0 0 24 24"><path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z"/></symbol>
+                            <symbol id="mi-menu_open" viewBox="0 0 24 24"><path d="M3 18h13v-2H3v2zm0-5h10v-2H3v2zm0-7v2h13V6H3zm18 9.59L17.42 12 21 8.41 19.59 7l-5 5 5 5L21 15.59z"/></symbol>
+                            <symbol id="mi-home" viewBox="0 0 24 24"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></symbol>
+                            <symbol id="mi-bar_chart" viewBox="0 0 24 24"><path d="M5 9.2h3V19H5V9.2zm5.5-4.2h3v14h-3V5zm5.5 7h3v7h-3v-7z"/></symbol>
+                            <symbol id="mi-history" viewBox="0 0 24 24"><path d="M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></symbol>
+                            <symbol id="mi-article" viewBox="0 0 24 24"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-5 14H7v-2h7v2zm3-4H7v-2h10v2zm0-4H7V7h10v2z"/></symbol>
+                            <symbol id="mi-show_chart" viewBox="0 0 24 24"><path d="M3.5 18.49l6-6.01 4 4L22 6.92l-1.41-1.41-7.09 7.97-4-4L2 16.99z"/></symbol>
+                            <symbol id="mi-equalizer" viewBox="0 0 24 24"><path d="M10 20h4V4h-4v16zm-6 0h4v-8H4v8zm12-11v11h4V9h-4z"/></symbol>
+                            <symbol id="mi-list" viewBox="0 0 24 24"><path d="M3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm4 4h14v-2H7v2zm0 4h14v-2H7v2zM7 7v2h14V7H7z"/></symbol>
+                            <symbol id="mi-settings" viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94L14.4 2.81c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.21.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></symbol>
+                            <symbol id="mi-chevron_left" viewBox="0 0 24 24"><path d="M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></symbol>
+                            <symbol id="mi-chevron_right" viewBox="0 0 24 24"><path d="M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></symbol>
+                            <symbol id="mi-arrow_back" viewBox="0 0 24 24"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></symbol>
+                            <symbol id="mi-arrow_forward" viewBox="0 0 24 24"><path d="m12 4-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8z"/></symbol>
+                            <symbol id="mi-today" viewBox="0 0 24 24"><path d="M19 3h-1V1h-2v2H8V1H6v2H5c-1.11 0-1.99.9-1.99 2L3 19c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16H5V8h14v11zM7 10h5v5H7z"/></symbol>
+                            <symbol id="mi-autorenew" viewBox="0 0 24 24"><path d="M12 6v3l4-4-4-4v3c-4.42 0-8 3.58-8 8 0 1.57.46 3.03 1.24 4.26L6.7 14.8c-.45-.83-.7-1.79-.7-2.8 0-3.31 2.69-6 6-6zm6.76 1.74L17.3 9.2c.44.84.7 1.79.7 2.8 0 3.31-2.69 6-6 6v-3l-4 4 4 4v-3c4.42 0 8-3.58 8-8 0-1.57-.46-3.03-1.24-4.26z"/></symbol>
+                            <symbol id="mi-stop" viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></symbol>
+                            <symbol id="mi-fullscreen" viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></symbol>
+                            <symbol id="mi-fullscreen_exit" viewBox="0 0 24 24"><path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/></symbol>
+                            <symbol id="mi-close" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></symbol>
+                            <symbol id="mi-save" viewBox="0 0 24 24"><path d="M17 3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V7l-4-4zm-5 16c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3zm3-10H5V5h10v4z"/></symbol>
+                            <symbol id="mi-help" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 17h-2v-2h2v2zm2.07-7.75-.9.92C13.45 12.9 13 13.5 13 15h-2v-.5c0-1.1.45-2.1 1.17-2.83l1.24-1.26c.37-.36.59-.86.59-1.41 0-1.1-.9-2-2-2s-2 .9-2 2H8c0-2.21 1.79-4 4-4s4 1.79 4 4c0 .88-.36 1.68-.93 2.25z"/></symbol>
+                            <symbol id="mi-zoom_in" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/><path d="M12 10h-2v2H9v-2H7V9h2V7h1v2h2v1z"/></symbol>
+                            <symbol id="mi-open_with" viewBox="0 0 24 24"><path d="M10 9h4V6h3l-5-5-5 5h3v3zm-1 1H6V7l-5 5 5 5v-3h3v-4zm14 2-5-5v3h-3v4h3v3l5-5zm-9 3h-4v3H7l5 5 5-5h-3v-3z"/></symbol>
+                            <symbol id="mi-fit_screen" viewBox="0 0 24 24"><path d="M17 4h3c1.1 0 2 .9 2 2v2h-2V6h-3V4zM4 8V6h3V4H4c-1.1 0-2 .9-2 2v2h2zm16 8v2h-3v2h3c1.1 0 2-.9 2-2v-2h-2zM7 18H4v-2H2v2c0 1.1.9 2 2 2h3v-2zM18 8H6v8h12V8z"/></symbol>
+                            <symbol id="mi-expand_more" viewBox="0 0 24 24"><path d="m16.59 8.59L12 13.17 7.41 8.59 6 10l6 6 6-6z"/></symbol>
+                            <symbol id="mi-expand_less" viewBox="0 0 24 24"><path d="m12 8-6 6 1.41 1.41L12 10.83l4.59 4.58L18 14z"/></symbol>
+                            <symbol id="mi-search" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></symbol>
+                            <symbol id="mi-schedule" viewBox="0 0 24 24"><path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm.5-13H11v6l5.25 3.15.77-1.28-4.52-2.67V7z"/></symbol>
+                            <symbol id="mi-arrow_upward" viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.59 5.58L20 12l-8-8z"/></symbol>
+                            <symbol id="mi-arrow_downward" viewBox="0 0 24 24"><path d="m20 12-1.41-1.41L13 16.17V4h-2v12.17l-5.59-5.58L4 12l8 8z"/></symbol>
+                            <symbol id="mi-signal_wifi_0_bar" viewBox="0 0 24 24"><path d="M12 6c3.33 0 6.49 1.08 9.08 3.07L12 18.17 2.92 9.07C5.51 7.08 8.67 6 12 6zm0-2C7.31 4 3.07 5.9 0 8.98L12 21 24 8.98C20.93 5.9 16.69 4 12 4z"/></symbol>
+                            <symbol id="mi-signal_wifi_4_bar" viewBox="0 0 24 24"><path d="M12.01 21.49 23.64 7c-.45-.34-4.93-4-11.64-4C5.28 3 .81 6.66.36 7l11.63 14.49.01.01.01-.01z"/></symbol>
+                            <symbol id="mi-signal_wifi_off" viewBox="0 0 24 24"><path d="M23.64 7c-.45-.34-4.93-4-11.64-4-1.5 0-2.89.19-4.15.48L18.18 13.8 23.64 7zm-6.6 8.22L3.27 1.44 2 2.72l2.05 2.06C1.91 5.76.59 6.82.36 7l11.63 14.49.01.01.01-.01 3.9-4.86 3.32 3.32 1.27-1.27-3.46-3.46z"/></symbol>
+                            <symbol id="mi-check_circle" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></symbol>
+                            <symbol id="mi-warning" viewBox="0 0 24 24"><path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></symbol>
+                            <symbol id="mi-error" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/></symbol>
+                            <symbol id="mi-info" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/></symbol>
+                        </defs>
+                    </svg>
+                    <nav class="homeAccessGrid px-2 pt-2 pb-3" aria-label="Funciones del medidor">
+                        <a class="homeAccess" href="#allMeasures"><svg aria-hidden="true" viewBox="0 0 240 126" preserveAspectRatio="xMidYMid slice"><use href="#access-measures"/></svg><span>Tabla de mediciones</span></a>
+                        <a class="homeAccess" href="#eventHistory"><svg aria-hidden="true" viewBox="0 0 240 126" preserveAspectRatio="xMidYMid slice"><use href="#access-event-history"/></svg><span>Historial de eventos<small data-home-update="events" hidden></small></span></a>
+                        <a class="homeAccess" href="#history"><svg aria-hidden="true" viewBox="0 0 240 126" preserveAspectRatio="xMidYMid slice"><use href="#access-history"/></svg><span>Histórico de mediciones<small data-home-update="history" hidden></small></span></a>
+                        <a class="homeAccess" href="#qualityPage"><svg aria-hidden="true" viewBox="0 0 240 126" preserveAspectRatio="xMidYMid slice"><use href="#access-quality"/></svg><span>Calidad de energía</span></a>
+                        <a class="homeAccess" href="#scopePage"><svg aria-hidden="true" viewBox="0 0 240 126" preserveAspectRatio="xMidYMid slice"><use href="#access-scope"/></svg><span>Osciloscopio</span></a>
+                        <a class="homeAccess" href="#gridEvents"><svg aria-hidden="true" viewBox="0 0 240 126" preserveAspectRatio="xMidYMid slice"><use href="#access-events"/></svg><span>Capturas de eventos<small data-home-update="events" hidden></small></span></a>
+                        <a class="homeAccess" href="#waveCatalog"><svg aria-hidden="true" viewBox="0 0 240 126" preserveAspectRatio="xMidYMid slice"><use href="#access-wave"/></svg><span>Oscilografías</span></a>
+                        <a class="homeAccess" href="#settings"><svg aria-hidden="true" viewBox="0 0 240 126" preserveAspectRatio="xMidYMid slice"><use href="#access-settings"/></svg><span>Configuración</span></a>
+                    </nav>
+                </div>
+                <div class="tab-pane" id="allMeasures" role="region" aria-labelledby="allMeasures-tab">
+                    <div class="row p-2"><div class="col divScrollX"><div id="powerTable" class="powerTable"></div></div></div>
+                    <section class="meterGaugeGrid px-2" aria-label="Indicadores de medición">
+                        <section class="meterGaugeItem"><h3>Voltaje</h3><div id="gaugeVoltaje" class="gauge meter"></div></section>
+                        <section class="meterGaugeItem"><h3>Voltaje fases</h3><div id="gaugeVoltajeF" class="gauge meter"></div></section>
+                        <section class="meterGaugeItem"><h3>Corriente</h3><div id="gaugeCorriente" class="gauge meter"></div></section>
+                        <section class="meterGaugeItem"><h3>Potencia total</h3><div id="gaugePotencia" class="gauge meter"></div></section>
+                    </section>
+                    <details class="m-2"><summary>Mediciones agrupadas</summary>
                     <div class="row p-2">
                         <div class="col-md-6 col-sm-12">
                             <table class="table table-responsive powerTable" style="background-color: rgba(177, 145, 250, 0.1)">
@@ -406,6 +510,7 @@ bootApp();
                             </table>
                         </div>
                     </div>
+                    </details>
                     <section class="phasorSection" aria-labelledby="phasorTitle">
                         <div class="phasorHeader">
                             <div><h2 id="phasorTitle">Fasores de tensión y corriente</h2><p class="text-muted small mb-0">Ángulos medidos por el ADE9000. Cada grupo usa su propia escala de amplitud.</p></div>
@@ -478,13 +583,6 @@ bootApp();
                         <div class="small text-muted mt-1">El formateo borra solo la partición de diagnóstico; histórico y eventos quedan intactos.</div>
                     </section>
                 </div>
-                <div class="tab-pane" id="allMeasures" role="region" aria-labelledby="allMeasures-tab">
-                    <div class="row p-2">
-                        <div class="col divScrollX">
-                            <div id="powerTable" class="powerTable"></div>
-                        </div>
-                    </div>
-                </div>
                 <div class="tab-pane" id="history" role="region" aria-labelledby="history-tab">
                     <div class="p-2 historyViewer">
                         <div class="historyControls">
@@ -502,8 +600,8 @@ bootApp();
                                     </optgroup>
                                 </select>
                                 <div class="btn-group btn-group-sm" role="group" aria-label="Desplazar intervalo">
-                                    <button id="historyPrevButton" class="btn btn-outline-secondary" type="button" aria-label="Período anterior" title="Período anterior"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.4 5.4 14 4l-8 8 8 8 1.4-1.4L8.8 12z"/></svg></button>
-                                    <button id="historyNextButton" class="btn btn-outline-secondary" type="button" aria-label="Período siguiente" title="Período siguiente"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.6 18.6 10 20l8-8-8-8-1.4 1.4 6.6 6.6z"/></svg></button>
+                                    <button id="historyPrevButton" class="btn btn-outline-secondary materialIconButton" type="button" aria-label="Período anterior" title="Período anterior"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-chevron_left"></use></svg></button>
+                                    <button id="historyNextButton" class="btn btn-outline-secondary materialIconButton" type="button" aria-label="Período siguiente" title="Período siguiente"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-chevron_right"></use></svg></button>
                                 </div>
                                 <button id="historyLoadButton" class="btn btn-sm btn-primary" type="button">Cargar</button>
                             </div>
@@ -511,6 +609,28 @@ bootApp();
                         <div id="historyChartSelectors" class="d-flex flex-wrap align-items-center gap-1 mb-2" role="group" aria-label="Gráficas históricas"></div>
                         <div id="historyViewerStatus" class="small text-muted mb-2" role="status">Seleccione un intervalo para consultar el histórico.</div>
                         <div id="historyChartList"></div>
+                    </div>
+                </div>
+                <div class="tab-pane" id="consumption" role="region" aria-labelledby="consumption-tab">
+                    <div class="p-2">
+                        <div id="consumptionControls" hidden>
+                            <div id="consumptionRangeControls"></div>
+                            <div class="d-flex align-items-center flex-wrap gap-2 mb-2">
+                            <div class="btn-group btn-group-sm" role="group" aria-label="Energías visibles">
+                                <input class="btn-check" type="checkbox" id="consumptionActive" checked><label class="btn btn-outline-secondary" for="consumptionActive">Activa</label>
+                                <input class="btn-check" type="checkbox" id="consumptionReactive"><label class="btn btn-outline-secondary" for="consumptionReactive">Reactiva</label>
+                                <input class="btn-check" type="checkbox" id="consumptionApparent"><label class="btn btn-outline-secondary" for="consumptionApparent">Aparente</label>
+                            </div>
+                            <select id="consumptionPhase" class="form-select form-select-sm w-auto" aria-label="Fase de energía activa">
+                                <option value="-1">Total</option><option value="0">Fase R</option><option value="1">Fase S</option><option value="2">Fase T</option>
+                            </select>
+                            <button id="consumptionRefresh" class="btn btn-sm btn-outline-secondary materialIconButton" type="button" title="Actualizar" aria-label="Actualizar"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-autorenew"></use></svg></button>
+                            <span id="consumptionCheckpoint" class="small text-muted"></span>
+                            </div>
+                        </div>
+                        <div id="consumptionStatus" class="small text-muted" role="status"></div>
+                        <div id="consumptionEmpty" class="small text-muted"></div>
+                        <div id="consumptionChart" class="consumptionChart"></div>
                     </div>
                 </div>
                 <div class="tab-pane" id="settings" role="region" aria-labelledby="settings-tab"></div>
@@ -521,9 +641,9 @@ bootApp();
                             <label class="eventHistoryDate"><span>Desde</span><span id="eventHistoryFromLabel" class="eventHistoryDateValue"></span><input id="eventHistoryFrom" aria-label="Desde" type="datetime-local" step="1"></label>
                             <label class="eventHistoryDate"><span>Hasta</span><span id="eventHistoryToLabel" class="eventHistoryDateValue"></span><input id="eventHistoryTo" aria-label="Hasta" type="datetime-local" step="1"></label>
                             <div class="btn-group btn-group-sm eventHistoryPeriodNav" role="group" aria-label="Navegar periodos">
-                                <button id="eventHistoryPrevious" class="btn btn-outline-secondary" type="button" title="Periodo anterior" aria-label="Periodo anterior"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.4 5.4 14 4l-8 8 8 8 1.4-1.4L8.8 12z"/></svg></button>
-                                <button id="eventHistoryCurrent" class="btn btn-outline-secondary" type="button" title="Periodo actual" aria-label="Periodo actual"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2m0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8m1-13h-2v6l5 3 1-1.7-4-2.3z"/></svg></button>
-                                <button id="eventHistoryNext" class="btn btn-outline-secondary" type="button" title="Periodo siguiente" aria-label="Periodo siguiente"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.6 18.6 10 20l8-8-8-8-1.4 1.4 6.6 6.6z"/></svg></button>
+                                <button id="eventHistoryPrevious" class="btn btn-outline-secondary materialIconButton" type="button" title="Periodo anterior" aria-label="Periodo anterior"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-chevron_left"></use></svg></button>
+                                <button id="eventHistoryCurrent" class="btn btn-outline-secondary materialIconButton" type="button" title="Periodo actual" aria-label="Periodo actual"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-schedule"></use></svg></button>
+                                <button id="eventHistoryNext" class="btn btn-outline-secondary materialIconButton" type="button" title="Periodo siguiente" aria-label="Periodo siguiente"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-chevron_right"></use></svg></button>
                             </div>
                         </div>
                         <div class="eventHistoryToolbar">
@@ -534,8 +654,8 @@ bootApp();
                             </select>
                             <button class="btn btn-outline-secondary eventHistoryFilterAll" type="button" data-history-group="all" aria-pressed="true" title="Mostrar todos los tipos">Todos</button>
                             <button class="btn btn-outline-secondary eventHistoryFilterAll" type="button" data-history-group="none" aria-pressed="false" title="Ocultar todos los tipos">Ninguno</button>
-                            <button id="eventHistoryLoad" class="btn btn-primary btn-sm" type="button" title="Analizar / actualizar" aria-label="Analizar / actualizar"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.7 6.3A8 8 0 1 0 20 12h-2a6 6 0 1 1-1.8-4.2L13 11h8V3z"/></svg></button>
-                            <button id="eventHistoryStop" class="btn btn-outline-secondary btn-sm" type="button" disabled title="Detener analisis" aria-label="Detener analisis"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6z"/></svg></button>
+                            <button id="eventHistoryLoad" class="btn btn-primary btn-sm materialIconButton" type="button" title="Analizar / actualizar" aria-label="Analizar / actualizar"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-autorenew"></use></svg></button>
+                            <button id="eventHistoryStop" class="btn btn-outline-secondary btn-sm materialIconButton" type="button" disabled title="Detener análisis" aria-label="Detener análisis"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-stop"></use></svg></button>
                         </div>
                         <div class="eventHistoryFilters" aria-label="Tipos de registros">
                             <div id="eventHistoryFilterPoints" role="group" aria-label="Eventos de linea"><button class="btn btn-outline-secondary eventHistoryFilterGroup" type="button" data-history-group="points" aria-pressed="false" title="Mostrar solo eventos de linea">Eventos</button></div>
@@ -545,10 +665,10 @@ bootApp();
                         <div id="eventHistoryStatus" class="small text-muted my-1" role="status" aria-live="polite">Ultima semana</div>
                         <div id="eventHistoryCacheStatus" class="small text-muted"></div>
                         <progress id="eventHistoryProgress" class="eventHistoryProgress" max="1" value="0" aria-label="Progreso del analisis"></progress>
-                        <div id="eventHistoryWarning" class="alert alert-warning alert-dismissible small py-2 d-none" role="status"><span id="eventHistoryWarningText"></span><button type="button" class="btn-close py-2" data-bs-dismiss="alert" aria-label="Cerrar aviso" title="Cerrar aviso"></button></div>
+                        <div id="eventHistoryWarning" class="alert alert-warning alert-dismissible small py-2 d-none" role="status"><span id="eventHistoryWarningText"></span><button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Cerrar aviso" title="Cerrar aviso"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-close"></use></svg></button></div>
                         <div id="eventHistoryTimeline" class="eventHistoryTimeline" aria-label="Linea temporal por entrada"></div>
                         <div id="eventHistoryAxis" class="eventHistoryAxis small text-muted"></div>
-                        <div class="eventHistoryLegend small"><span data-history-legend="normal">Normal registrado</span><span data-history-legend="low">Baja tensión</span><span data-history-legend="abnormal">Red anormal</span><span data-history-legend="outage">Sin tensión / corte</span><span data-history-legend="high">Alta tensión</span><span data-history-legend="current">Alta corriente</span><span class="eventHistoryLegendPoint" data-history-legend="dip" style="--event-color:#c58b16">DIP</span><span class="eventHistoryLegendPoint" data-history-legend="swell" style="--event-color:#c94d83">Swell</span><span class="eventHistoryLegendPoint" data-history-legend="pulse" style="--event-color:#16859b">Pico de corriente</span><span class="eventHistoryLegendUnknown">Sin datos reconstruidos</span><span class="eventHistoryLegendPartial">Rayado: parcial o sin cierre</span></div>
+                        <div class="eventHistoryLegend small"><span data-history-legend="normal" style="--history-color:#6abf91">Normal registrado</span><span data-history-legend="low" style="--history-color:#e3aa2b">Baja tensión</span><span data-history-legend="abnormal" style="--history-color:#f07836">Red anormal</span><span data-history-legend="outage" style="--history-color:#d64b5b">Sin tensión / corte</span><span data-history-legend="high" style="--history-color:#7d5ac7">Alta tensión</span><span data-history-legend="current" style="--history-color:#2878c7">Alta corriente</span><span class="eventHistoryLegendPoint" data-history-legend="dip" style="--history-color:#b67c00">DIP</span><span class="eventHistoryLegendPoint" data-history-legend="swell" style="--history-color:#bb4f91">Swell</span><span class="eventHistoryLegendPoint" data-history-legend="pulse" style="--history-color:#148b9d">Pico de corriente</span><span class="eventHistoryLegendUnknown">Sin datos reconstruidos</span><span class="eventHistoryLegendPartial">Rayado: tramo incierto</span></div>
                         <div id="eventHistorySummary" class="small text-muted my-1"></div>
                         <div id="eventHistoryNote" class="small text-muted mb-2"></div>
                         <ul class="nav nav-tabs mb-1" role="tablist">
@@ -592,7 +712,7 @@ bootApp();
                         </div>
                         <div class="modal fade" id="eventHistoryPreview" tabindex="-1" aria-labelledby="eventHistoryPreviewTitle" aria-hidden="true">
                             <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable"><div class="modal-content">
-                                <div class="modal-header gap-2"><h2 id="eventHistoryPreviewTitle" class="modal-title fs-6">Vista previa</h2><button id="eventHistoryPreviewExpand" type="button" class="btn btn-sm btn-outline-secondary ms-auto" title="Pantalla completa" aria-label="Pantalla completa" aria-pressed="false">&#x26F6;</button><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button></div>
+                                <div class="modal-header gap-2"><h2 id="eventHistoryPreviewTitle" class="modal-title fs-6">Vista previa</h2><button id="eventHistoryPreviewExpand" type="button" class="btn btn-sm btn-outline-secondary materialIconButton ms-auto" title="Pantalla completa" aria-label="Pantalla completa" aria-pressed="false"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-fullscreen"></use></svg></button><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-close"></use></svg></button></div>
                                 <div class="modal-body">
                                     <div id="eventHistoryPreviewInfo" class="small text-muted mb-2"></div>
                                     <div class="d-flex flex-wrap gap-2 align-items-center mb-2" role="group" aria-label="Navegacion del evento">
@@ -600,20 +720,51 @@ bootApp();
                                         <button id="eventHistoryPreviewFull" class="btn btn-sm btn-outline-secondary" type="button" aria-pressed="false">Ver todo</button>
                                         <label class="small d-inline-flex align-items-center gap-1"><input id="eventHistoryPreviewPan" type="checkbox">Mover</label>
                                         <label class="small d-inline-flex align-items-center gap-1"><input id="eventHistoryPreviewLink" type="checkbox" checked>Vincular vistas</label>
+                                        <label class="small d-inline-flex align-items-center gap-1"><input id="eventHistoryPreviewTall" type="checkbox">Aumentar altura</label>
                                     </div>
                                     <div id="eventHistoryPreviewSectionStatus" class="small text-muted mb-2" role="status"></div>
                                     <div id="eventHistoryPreviewSignals" class="eventHistorySignals mb-2" role="group" aria-label="Senales visibles"></div>
                                     <div id="eventHistoryPreviewSignalStatus" class="small text-muted mb-2" role="status"></div>
                                     <div id="eventHistoryPreviewWarnings" class="small text-danger" role="status"></div>
                                     <div id="eventHistoryPreviewFastStatus" class="small text-muted" role="status"></div>
-                                    <div id="eventHistoryPreviewFast" class="eventHistoryPreviewChart"></div>
+                                    <div id="eventHistoryPreviewFast" class="eventHistoryPreviewChart d-none"></div>
                                     <div id="eventHistoryPreviewWaveStatus" class="small text-muted" role="status"></div>
-                                    <div id="eventHistoryPreviewWave" class="eventHistoryPreviewChart"></div>
-                                    <div id="eventHistoryPreviewRecords" class="d-flex flex-wrap gap-1 mb-2" aria-label="Marcas del evento"></div>
+                                    <div id="eventHistoryPreviewWave" class="eventHistoryPreviewChart d-none"></div>
+                                    <table id="eventHistoryPreviewRecords" class="table table-sm small mb-2 d-none" aria-label="Ocurrencias del tramo">
+                                        <thead><tr><th scope="col">Relativo</th><th scope="col">Fecha y hora</th><th scope="col">Ocurrencia</th></tr></thead><tbody></tbody>
+                                    </table>
                                 </div>
                                 <div class="modal-footer"><select id="eventHistoryPreviewCapture" class="form-select form-select-sm w-auto" aria-label="Captura para ver detalles"></select><button id="eventHistoryPreviewDetails" class="btn btn-primary btn-sm" type="button" disabled>Ver detalles</button><button class="btn btn-outline-secondary btn-sm" type="button" data-bs-dismiss="modal">Cerrar</button></div>
                             </div></div>
                         </div>
+                    </div>
+                </div>
+                <div class="tab-pane p-2" id="waveCatalog" role="region" aria-labelledby="waveCatalog-tab">
+                    <div class="waveCatalogToolbar d-flex align-items-center flex-wrap gap-2 mb-2">
+                        <strong>Oscilografías</strong>
+                        <div id="waveCatalogStats" class="small text-muted" aria-label="Estadísticas de oscilografías" title="Con cierre indica que el cierre es válido. Al abrir una Wave se verifica el CRC de sus muestras."></div>
+                        <div class="d-flex gap-1 ms-auto">
+                            <select id="waveCatalogFilter" class="form-select form-select-sm" aria-label="Filtrar oscilografías">
+                                <option value="all">Todas</option><option value="closed">Con cierre</option>
+                                <option value="partial">Incompletas</option><option value="failed">Fallidas</option>
+                                <option value="orphan">Huérfanas</option><option value="unknown">Sin verificar</option>
+                            </select>
+                            <button id="waveCatalogRefresh" class="btn btn-sm btn-outline-secondary materialIconButton" type="button" title="Actualizar catálogo" aria-label="Actualizar catálogo"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-autorenew"></use></svg></button>
+                        </div>
+                    </div>
+                    <div id="waveCatalogStatus" class="small text-muted mb-2" role="status"></div>
+                    <div class="waveCatalogLayout">
+                        <div class="waveCatalogList" aria-label="Lista de oscilografías">
+                            <div id="waveCatalogRows" class="list-group list-group-flush"></div>
+                        </div>
+                        <section class="waveCatalogDetail" aria-label="Detalle de oscilografía">
+                            <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
+                                <strong id="waveCatalogTitle">Seleccione una oscilografía</strong>
+                                <div id="waveCatalogLinks" class="d-flex gap-2 flex-wrap small"></div>
+                            </div>
+                            <div id="waveCatalogDetailStatus" class="small text-muted my-1" role="status"></div>
+                            <div id="waveCatalogChart" class="waveCatalogChart d-none"></div>
+                        </section>
                     </div>
                 </div>
 				<div class="tab-pane" id="gridEvents" role="region" aria-labelledby="gridEvents-tab">
@@ -624,9 +775,9 @@ bootApp();
                             <label>Desde <input id="gridCaptureFrom" type="datetime-local" step="1" class="form-control form-control-sm" aria-label="Desde fecha y hora"></label>
                             <label>Hasta <input id="gridCaptureTo" type="datetime-local" step="1" class="form-control form-control-sm" aria-label="Hasta fecha y hora"></label>
                             <div class="btn-group btn-group-sm" role="group" aria-label="Desplazar periodo de capturas">
-                                <button class="btn btn-outline-secondary" type="button" data-capture-move="-1" title="Periodo anterior" aria-label="Periodo anterior">&#8592;</button>
-                                <button class="btn btn-outline-secondary" type="button" data-capture-move="0" title="Periodo actual" aria-label="Periodo actual">&#9678;</button>
-                                <button class="btn btn-outline-secondary" type="button" data-capture-move="1" title="Periodo siguiente" aria-label="Periodo siguiente">&#8594;</button>
+                                <button class="btn btn-outline-secondary materialIconButton" type="button" data-capture-move="-1" title="Periodo anterior" aria-label="Periodo anterior"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-chevron_left"></use></svg></button>
+                                <button class="btn btn-outline-secondary materialIconButton" type="button" data-capture-move="0" title="Periodo actual" aria-label="Periodo actual"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-schedule"></use></svg></button>
+                                <button class="btn btn-outline-secondary materialIconButton" type="button" data-capture-move="1" title="Periodo siguiente" aria-label="Periodo siguiente"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-chevron_right"></use></svg></button>
                             </div>
                         </div>
                         <div class="gridCaptureFilterLine gridCaptureSelections">
@@ -635,21 +786,25 @@ bootApp();
                                 <div id="gridCapturePhases" class="btn-group btn-group-sm" role="group" aria-label="Filtrar por fases"></div>
                             </div>
                             <div class="gridCaptureFilterGroup gridCaptureEventTypes">
-                                <button class="gridFilterMobileToggle btn btn-outline-secondary" type="button" data-grid-filter="gridCaptureTypes" aria-label="Filtrar tipos de evento" aria-expanded="false">Eventos <span aria-hidden="true">&#9662;</span></button><span class="gridCaptureFilterLabel gridFilterDesktopLabel">Tipo de evento</span>
+                                <button class="gridFilterMobileToggle btn btn-outline-secondary" type="button" data-grid-filter="gridCaptureTypes" aria-label="Filtrar tipos de evento" aria-expanded="false">Eventos <svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-expand_more"></use></svg></button><span class="gridCaptureFilterLabel gridFilterDesktopLabel">Tipo de evento</span>
                                 <div id="gridCaptureTypes" class="btn-group btn-group-sm flex-wrap" role="group" aria-label="Tipo de evento"></div>
                             </div>
                             <div id="gridCaptureViewTools" class="gridCaptureViewTools">
-                                <div id="gridChartViewTools" class="gridChartNavTools" role="group" aria-label="Controles de vista">
+                                <div id="gridChartViewTools">
+                                    <h2 id="gridEventHeading" class="gridEventHeading d-none mb-0 fw-semibold"></h2>
+                                    <div class="gridChartNavTools" role="group" aria-label="Controles de vista">
                                     <span class="gridCaptureFilterLabel">Controles de gráfica</span>
                                     <div class="btn-group btn-group-sm"><button id="gridEventVoltageToggle" class="btn btn-outline-secondary active" type="button" aria-pressed="true">Voltajes</button><button id="gridEventCurrentToggle" class="btn btn-outline-secondary active" type="button" aria-pressed="true">Corrientes</button></div>
-                                    <div class="btn-group btn-group-sm" role="group" aria-label="Modo de navegación"><button id="gridEventZoomToggle" class="btn btn-outline-secondary active" type="button" aria-pressed="true" title="Arrastrá sobre la gráfica para ampliar" aria-label="Zoom"><span class="gridDesktopButtonText">Zoom</span><svg class="gridMobileIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27A6.5 6.5 0 1 0 14 15.5l.27.28v.79l5 4.99L20.49 20l-4.99-5zm-5 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg></button><button id="gridEventPanToggle" class="btn btn-outline-secondary" type="button" aria-pressed="false" title="Arrastrá la gráfica para desplazarte" aria-label="Mover"><span class="gridDesktopButtonText">Mover</span><svg class="gridMobileIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 6.41 15.59 9 17 7.59l-5-5-5 5L8.41 9 11 6.41V11H6.41L9 8.41 7.59 7l-5 5 5 5L9 15.59 6.41 13H11v4.59L8.41 15 7 16.41l5 5 5-5L15.59 15 13 17.59V13h4.59L15 15.59 16.41 17l5-5-5-5L15 8.41 17.59 11H13z"/></svg></button></div>
-                                    <button id="gridEventResetZoom" class="btn btn-outline-secondary btn-sm" type="button" title="Ver todo el tramo" aria-label="Restablecer zoom"><span class="gridDesktopButtonText">Vista completa</span><svg class="gridMobileIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h2V5h4V3H3v6zm0 12h6v-2H5v-4H3v6zM19 19h-4v2h6v-6h-2v4zM15 3v2h4v4h2V3h-6z"/></svg></button>
-                                    <button id="gridEventExpand" class="btn btn-outline-secondary btn-sm" type="button" title="Ampliar gráficas" aria-label="Ampliar gráficas" aria-pressed="false">&#x26F6;</button>
-                                    <div class="dropdown"><button class="btn btn-outline-secondary btn-sm" type="button" data-bs-toggle="dropdown" aria-expanded="false" title="Opciones de las gráficas" aria-label="Opciones de las gráficas">&#9881;</button>
+                                    <div class="btn-group btn-group-sm" role="group" aria-label="Modo de navegación"><button id="gridEventZoomToggle" class="btn btn-outline-secondary active" type="button" aria-pressed="true" title="Arrastrá sobre la gráfica para ampliar" aria-label="Zoom"><span class="gridDesktopButtonText">Zoom</span><svg class="gridMobileIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-search"></use></svg></button><button id="gridEventPanToggle" class="btn btn-outline-secondary" type="button" aria-pressed="false" title="Arrastrá la gráfica para desplazarte" aria-label="Mover"><span class="gridDesktopButtonText">Mover</span><svg class="gridMobileIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-open_with"></use></svg></button></div>
+                                    <button id="gridEventResetZoom" class="btn btn-outline-secondary btn-sm" type="button" title="Ver todo el tramo" aria-label="Restablecer zoom"><span class="gridDesktopButtonText">Vista completa</span><svg class="gridMobileIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-fit_screen"></use></svg></button>
+                                    <button id="gridEventExpand" class="btn btn-outline-secondary btn-sm materialIconButton" type="button" title="Ampliar gráficas" aria-label="Ampliar gráficas" aria-pressed="false"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-fullscreen"></use></svg></button>
+                                    <div class="dropdown"><button class="btn btn-outline-secondary btn-sm materialIconButton" type="button" data-bs-toggle="dropdown" data-bs-display="static" aria-expanded="false" title="Opciones de las gráficas" aria-label="Opciones de las gráficas"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-settings"></use></svg></button>
                                         <div class="dropdown-menu dropdown-menu-end p-2 gridChartOptions">
                                             <label><input id="gridEventMarkers" type="checkbox" checked> Marcas</label>
                                             <label title="Sincroniza zoom y desplazamiento entre FAST y oscilografía"><input id="gridEventLinkViews" type="checkbox" checked> Vincular vistas</label>
+                                            <label title="Muestra los bytes almacenados de cada captura FAST"><input id="gridEventDebugEnabled" type="checkbox"> Modo debug</label>
                                         </div>
+                                    </div>
                                     </div>
                                 </div>
                             </div>
@@ -658,12 +813,12 @@ bootApp();
                     <div class="gridEventsLayout p-2">
                         <div class="gridEventsCaptures">
                             <div class="border rounded p-2 gridEventsCaptureBox">
-                                <div class="d-flex justify-content-between align-items-center gap-1 mb-2"><strong>Capturas</strong><small id="gridCaptureFilterStatus" class="text-muted ms-auto text-end" role="status"></small><div class="btn-group btn-group-sm"><button id="gridEventsRefresh" class="btn btn-outline-secondary" type="button" title="Actualizar capturas" aria-label="Actualizar capturas">&#8635;</button></div></div>
+                                <div class="d-flex justify-content-between align-items-center gap-1 mb-2"><strong>Capturas</strong><small id="gridCaptureFilterStatus" class="text-muted ms-auto text-end" role="status"></small><div class="btn-group btn-group-sm"><button id="gridEventsRefresh" class="btn btn-outline-secondary materialIconButton" type="button" title="Actualizar capturas" aria-label="Actualizar capturas"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-autorenew"></use></svg></button></div></div>
                                 <div id="gridEventsStatus" class="small text-muted mb-2" role="status">Seleccione Eventos para cargar las capturas.</div>
                                 <div id="gridEventsList" class="list-group list-group-flush"></div>
                             </div>
                         </div>
-                        <div class="gridPanelDivider" data-panel="captures"><button type="button" class="gridPanelCollapse" aria-label="Ocultar capturas" title="Ocultar capturas">&#8249;</button></div>
+                        <div class="gridPanelDivider" data-panel="captures"><button type="button" class="gridPanelCollapse materialIconButton" aria-label="Ocultar capturas" title="Ocultar capturas"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-chevron_left"></use></svg></button></div>
                         <div class="gridEventsWorkspace" id="gridEventWorkspace">
                                 <div class="gridEventsPanels">
                                     <div id="gridEventChartPanel">
@@ -672,12 +827,12 @@ bootApp();
                                         </div>
                                         <details id="gridEventWaveDetails" class="gridEventInfo border-top mt-2 py-2" open>
                                             <summary>Oscilografía</summary>
-                                            <div class="d-flex gap-1 align-items-center my-1"><div id="gridWaveSelect" class="gridWaveList" role="group" aria-label="Oscilografías disponibles"></div><button id="gridWaveRefresh" type="button" class="btn btn-sm btn-outline-secondary" title="Recargar oscilografías" aria-label="Recargar oscilografías"><svg class="gridActionIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.93 9h-2.02A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z"/></svg></button></div>
+                                            <div class="d-flex gap-1 align-items-center my-1"><div id="gridWaveSelect" class="gridWaveList" role="group" aria-label="Oscilografías disponibles"></div><button id="gridWaveRefresh" type="button" class="btn btn-sm btn-outline-secondary materialIconButton" title="Recargar oscilografías" aria-label="Recargar oscilografías"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-autorenew"></use></svg></button></div>
                                             <div id="gridWaveStatus" class="small text-muted" role="status">Sin evento seleccionado.</div>
                                             <div id="gridWaveChart" class="historyChart d-none"></div>
                                         </details>
                                     </div>
-                                    <div class="gridPanelDivider" data-panel="details"><button type="button" class="gridPanelCollapse" aria-label="Ocultar detalles" title="Ocultar detalles">&#8250;</button></div>
+                                    <div class="gridPanelDivider" data-panel="details"><button type="button" class="gridPanelCollapse materialIconButton" aria-label="Ocultar detalles" title="Ocultar detalles"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-chevron_right"></use></svg></button></div>
                                     <div class="gridEventSide">
                                         <div class="border-start ps-2"><div id="gridEventSummary" class="small fw-bold">Seleccione una captura para revisar sus registros.</div><div id="gridEventTrigger" class="small text-muted mt-1"></div><div id="gridEventWarnings" class="small text-danger mt-1 d-none" role="status"></div><div id="gridEventOverview" class="gridEventOverview my-2" aria-label="Resumen de la captura"></div><strong class="small">Transiciones y eventos</strong><div id="gridEventTransitions" class="small mt-2"><span class="text-muted">Sin evento cargado.</span></div></div>
                                         <details id="gridEventContextDetails" class="gridEventInfo border-top mt-2 py-2" open>
@@ -730,8 +885,8 @@ bootApp();
                         <div id="chartContainer" style="height: 600px"></div>
                         <section class="scopeFft" aria-label="Espectro de frecuencia">
                             <div class="scopeFftToolbar">
-                                <button type="button" id="scopeFftReset" class="btn btn-sm btn-outline-secondary" title="Restablecer zoom FFT" aria-label="Restablecer zoom FFT">↺</button>
-                                <button type="button" id="scopeFftExpand" class="btn btn-sm btn-outline-secondary" title="Ampliar FFT" aria-label="Ampliar FFT" aria-pressed="false">⛶</button>
+                                <button type="button" id="scopeFftReset" class="btn btn-sm btn-outline-secondary materialIconButton" title="Restablecer zoom FFT" aria-label="Restablecer zoom FFT"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-autorenew"></use></svg></button>
+                                <button type="button" id="scopeFftExpand" class="btn btn-sm btn-outline-secondary materialIconButton" title="Ampliar FFT" aria-label="Ampliar FFT" aria-pressed="false"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-fullscreen"></use></svg></button>
                                 <select id="scopeFftRange" class="form-select form-select-sm" aria-label="Frecuencia maxima FFT">
                                     <option value="500">0–500 Hz</option><option value="1000" selected>0–1 kHz</option>
                                     <option value="2000">0–2 kHz</option><option value="4000">0–4 kHz</option>
@@ -943,6 +1098,22 @@ bootApp();
         </div>
     </nav>
 </div>
+        </div>
+        <div class="modal fade" id="gridEventDebugModal" tabindex="-1" aria-labelledby="gridEventDebugTitle" aria-hidden="true">
+            <div class="modal-dialog modal-xl modal-dialog-scrollable modal-fullscreen-sm-down">
+                <div class="modal-content">
+                    <div class="modal-header py-2">
+                        <div class="min-w-0"><h2 class="modal-title fs-6" id="gridEventDebugTitle">Datos de captura</h2><div id="gridEventDebugStatus" class="small text-muted" role="status"></div></div>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-close"></use></svg></button>
+                    </div>
+                    <div class="modal-body">
+                        <div id="gridEventDebugSummary" class="small mb-2"></div>
+                        <div id="gridEventDebugPages" class="btn-group btn-group-sm flex-wrap mb-2" role="group" aria-label="Página de captura"></div>
+                        <div id="gridEventDebugPageContent"></div>
+                        <p class="small text-muted mt-3 mb-0">Los offsets son relativos a cada página. Hex muestra los bytes en el orden almacenado; decimal muestra el valor binario sin transformar. Las lecturas convertidas se indican por separado.</p>
+                    </div>
+                </div>
+            </div>
         </div>
     </body>
 </html>

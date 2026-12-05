@@ -35,8 +35,8 @@ function createHistoryChartPanels() {
         const panel = $('<section class="historyChartPanel">').attr('id','historyPanel'+capitalizeHistoryChart(key)).attr('data-chart',key).toggleClass('d-none',!visible).appendTo(list);
         const bar = $('<div class="historyChartBar">').appendTo(panel);
         $('<h3>').text(title + (getHistoryChartConfig(key).unit ? ' ('+getHistoryChartConfig(key).unit+')' : '')).appendTo(bar);
-        for (const [action,label,icon] of [['up','Subir grafica','&#8593;'],['down','Bajar grafica','&#8595;'],['pan','Arrastrar o seleccionar zoom','&#8596;'],['reset','Restablecer zoom','&#8634;'],['scale','Configurar escala','&#9881;']])
-            $('<button type="button" class="btn btn-sm btn-outline-secondary">').attr({'data-action':action,title:label,'aria-label':label}).html(icon).appendTo(bar);
+        for (const [action,label,icon] of [['up','Subir gráfica','arrow_upward'],['down','Bajar gráfica','arrow_downward'],['pan','Mover gráfica','open_with'],['reset','Restablecer zoom','autorenew'],['scale','Configurar escala','settings']])
+            $('<button type="button" class="btn btn-sm btn-outline-secondary materialIconButton">').attr({'data-action':action,title:label,'aria-label':label}).html(materialIconSvg(icon, 'controlIcon')).appendTo(bar);
         const scale = historyViewer.scales[key], form = $('<form class="historyScaleForm" hidden>').appendTo(panel);
         form.html('<label><input type="checkbox" name="auto"> Auto</label><label>Min <input type="number" name="min" step="any" required></label><label>Max <input type="number" name="max" step="any" required></label><button class="btn btn-sm btn-primary" type="submit">Aplicar</button><span class="small text-danger" role="status"></span>');
         form.find('[name=auto]').prop('checked',!scale);
@@ -202,11 +202,39 @@ function moveHistoryRange(direction) {
     loadHistoryViewer();
 }
 
-// Ejecuta una consulta histórica con un límite de tiempo; url identifica el recurso y timeoutMs el máximo de espera.
-async function fetchHistory(url, timeoutMs) {
+// Pide url hasta que el ESP termine de preparar el plan; options incluye la cancelacion de la vista.
+async function fetchHistoryResponse(url, options) {
+    const read = typeof fetchDeviceData === "function" ? fetchDeviceData : fetch;
+    for (;;) {
+        const response = await read(url, options);
+        if (response.status !== 202) return response;
+        const pending = await response.json();
+        if (pending.reason !== "history_plan_pending") throw Error("Respuesta inesperada al preparar Histórico.");
+        await new Promise((resolve, reject) => {
+            const {signal} = options;
+            signal?.throwIfAborted();
+            const cancel = () => {clearTimeout(timer); reject(signal.reason);};
+            const timer = setTimeout(() => {
+                signal?.removeEventListener("abort", cancel);
+                resolve();
+            }, 120);
+            signal?.addEventListener("abort", cancel, {once:true});
+        });
+    }
+}
+
+// Ejecuta la consulta url; timeoutMs limita la espera y signal cancela al salir.
+async function fetchHistory(url, timeoutMs, signal) {
+    signal?.throwIfAborted();
     const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), timeoutMs);
-    try { return await fetch(url, {cache: "no-store", signal: controller.signal}); }
-    finally { clearTimeout(timeout); }
+    const cancel = () => controller.abort();
+    signal?.addEventListener('abort', cancel, {once:true});
+    try {
+        const response = await fetchHistoryResponse(url, {cache: "no-store", signal: controller.signal});
+        if (!response.ok) throw new Error(await getHistoryError(response));
+        return await response.json();
+    }
+    finally { clearTimeout(timeout); signal?.removeEventListener('abort', cancel); }
 }
 
 // Calcula una espera proporcional a la descarga; bytes es el tamaño binario estimado.
@@ -237,12 +265,21 @@ function updateHistoryProgress(received, totalBytes) {
     setHistoryStatus("Descargando histórico: " + percent + "%");
 }
 
-// Descarga url mostrando avance; timeoutMs limita la espera, expectedBytes informa el progreso y devuelve buffer más bytes/s.
-async function fetchHistoryDownload(url, timeoutMs, expectedBytes) {
+// Descarga url con avance; timeoutMs limita la espera, expectedBytes estima el total y signal cancela.
+async function fetchHistoryDownload(url, timeoutMs, expectedBytes, signal) {
+    const read = () => readHistoryDownload(url, timeoutMs, expectedBytes, signal);
+    return typeof queueDeviceRead === "function" ? queueDeviceRead(signal, read) : read();
+}
+
+// Consume url en el turno reservado; timeoutMs, expectedBytes y signal controlan la lectura.
+async function readHistoryDownload(url, timeoutMs, expectedBytes, signal) {
+    signal?.throwIfAborted();
     const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), timeoutMs);
+    const cancel = () => controller.abort();
+    signal?.addEventListener('abort', cancel, {once:true});
     const startedAt = performance.now();
     try {
-        const response = await fetch(url, {cache: "no-store", signal: controller.signal});
+        const response = await fetchHistoryResponse(url, {cache: "no-store", signal: controller.signal});
         if (!response.ok) throw new Error(await getHistoryError(response));
         if (!response.body || !response.body.getReader) {
             const buffer = await response.arrayBuffer();
@@ -264,38 +301,64 @@ async function fetchHistoryDownload(url, timeoutMs, expectedBytes) {
         return {buffer: bytes.buffer, bytesPerSecond: received * 1000 / Math.max(1, performance.now() - startedAt)};
     } finally {
         clearTimeout(timeout);
+        signal?.removeEventListener('abort', cancel);
     }
+}
+
+// Cancela la consulta interactiva si active indica que se salio de Historico.
+function setHistoryViewerActive(active) {
+    if (!active) historyViewer.controller?.abort();
 }
 
 // Descarga y decodifica el intervalo seleccionado; sin parámetros.
 async function loadHistoryViewer() {
     if (historyViewer.loading || typeof CanvasJS === "undefined") return;
+    const controller = new AbortController(), {signal} = controller;
+    historyViewer.controller = controller;
     historyViewer.loading = true; $("#historyLoadButton,#historyPrevButton,#historyNextButton,#historyPreset,#historyFrom,#historyTo").prop("disabled", true); setHistoryStatus("Calculando rango disponible...");
     try {
         if (typeof loadCachedHistoryRange === "function" && await openHistoryCache()) {
             const range = getHistoryRangeQuery(), params = new URLSearchParams(range.query);
             const from = Number(params.get("from")), to = Number(params.get("to"));
-            const buffer = await loadCachedHistoryRange(from,to);
+            const buffer = await loadCachedHistoryRange(from,to,signal);
+            signal.throwIfAborted();
             historyViewer.records = decodeHistoryPages(buffer).filter(record => record.timestamp.getTime() >= from * 1000 && record.timestamp.getTime() <= to * 1000);
             historyViewer.seconds = range.seconds;
-            renderHistoryCharts(); setHistoryStatus("Intervalo cargado: " + historyViewer.records.length + " muestras · cache local compartida.");
+            renderHistoryCharts();
+            const gaps = historyCache.rangeGaps || 0;
+            setHistoryStatus("Intervalo cargado: " + historyViewer.records.length + " muestras" +
+                (gaps ? " · " + gaps + " páginas sin datos omitidas." : " · cache local compartida."));
         } else {
-        const range = getHistoryRangeQuery(), infoResponse = await fetchHistory(board.IP + "/history" + range.query, 30000);
-        if (!infoResponse.ok) throw new Error(await getHistoryError(infoResponse));
-        const info = await infoResponse.json(); updateHistoryProgress(0, info.downloadBytes);
-        const download = await fetchHistoryDownload(board.IP + "/history/data" + range.query, getHistoryDownloadTimeout(info.downloadBytes), info.downloadBytes);
+        const range = getHistoryRangeQuery(), read = () => fetchHistory(board.IP + "/history" + range.query, 30000, signal);
+        const info = await (typeof queueDeviceRead === "function" ? queueDeviceRead(signal, read) : read());
+        updateHistoryProgress(0, info.downloadBytes);
+        const download = await fetchHistoryDownload(board.IP + "/history/data" + range.query, getHistoryDownloadTimeout(info.downloadBytes), info.downloadBytes, signal);
+        signal.throwIfAborted();
         historyViewer.records = decodeHistoryPages(download.buffer); historyViewer.seconds = range.seconds;
         const invalidText = historyViewer.invalidPages ? ", " + historyViewer.invalidPages + " páginas con CRC inválido omitidas." : info.hasGaps ? ", con páginas inválidas omitidas." : ".";
         const rateKiB = download.bytesPerSecond / 1024, isSlow = download.bytesPerSecond < 150 * 1024;
         const slowText = isSlow ? " Descarga lenta; si el resto de la web también responde lento, reinicie router/switch." : "";
         renderHistoryCharts(); setHistoryStatus("Intervalo cargado: " + historyViewer.records.length + " muestras decodificadas, " + info.validPages + " páginas · " + rateKiB.toFixed(0) + " KiB/s" + invalidText + slowText, false, isSlow);
         }
-    } catch (error) { historyViewer.records = []; clearHistoryCharts(); setHistoryStatus(error.name === "AbortError" ? "La descarga demoró demasiado. Intente nuevamente." : error.message || "No se pudo cargar el histórico.", true); }
-    historyViewer.loading = false; $("#historyLoadButton,#historyPrevButton,#historyNextButton,#historyPreset,#historyFrom,#historyTo").prop("disabled", false);
+    } catch (error) {
+        if (signal.aborted) setHistoryStatus("Descarga cancelada.");
+        else { historyViewer.records = []; clearHistoryCharts(); setHistoryStatus(error.name === "AbortError" ? "La descarga demoró demasiado. Intente nuevamente." : error.message || "No se pudo cargar el histórico.", true); }
+    } finally {
+        historyViewer.controller = null;
+        historyViewer.loading = false;
+        $("#historyLoadButton,#historyPrevButton,#historyNextButton,#historyPreset,#historyFrom,#historyTo").prop("disabled", false);
+    }
 }
 
 // Obtiene el motivo de un error HTTP; response contiene la respuesta fallida.
-async function getHistoryError(response) { try { const data = await response.json(); return data.reason || "Error HTTP " + response.status; } catch (_) { return "Error HTTP " + response.status; } }
+async function getHistoryError(response) {
+    if (response.status === 503 && response.headers?.get("Retry-After")) {
+        await response.text();
+        return "Medidor ocupado con otra descarga. Volvé a intentar.";
+    }
+    try { const data = await response.json(); return data.reason || "Error HTTP " + response.status; }
+    catch (_) { return "Error HTTP " + response.status; }
+}
 
 // Decodifica páginas de 2048 bytes y devuelve muestras cronológicas; buffer contiene el archivo binario.
 function decodeHistoryPages(buffer) {

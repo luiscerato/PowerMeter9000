@@ -1,4 +1,6 @@
 #include "wave_event_store.h"
+#include "../web/data_read_channel.h"
+#include "recording_pause.h"
 #include "../event_settings.h"
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
@@ -35,8 +37,6 @@ bool waveEventStore::begin() {
     if (!commands || !ioQueue || !readQueue) return false;
     acquisition = static_cast<slice*>(allocateWaveWords(3 * sizeof(slice)));
     if (!acquisition) return false;
-    memset(recentWaveLinks, 0, sizeof(recentWaveLinks));
-    recentWaveLinkCursor = 0;
     eventSettingsSnapshot settings; eventSettingsGet(settings);
     metrics.requestedPreMs = settings.config.preMs;
     applyConfig(settings.config.waveEnabled, settings.config.waveMask);
@@ -57,10 +57,7 @@ bool waveEventStore::begin() {
             commitHeader footer, duplicate;
             const bool committed = read(block, 62, &footer, sizeof(footer), readQueue) && validCommit(footer) && footer.waveId == legacy.waveId &&
                 read(block, 63, &duplicate, sizeof(duplicate), readQueue) && !memcmp(&footer, &duplicate, sizeof(footer));
-            if (committed) {
-                committedSlots[(block * 2) / 8] |= 1U << ((block * 2) % 8);
-                cacheRecentLinks(footer, block, 0);
-            }
+            if (committed) committedSlots[(block * 2) / 8] |= 1U << ((block * 2) % 8);
             blockState[block] = 0;
             if (!newestId || int32_t(legacy.waveId - newestId) > 0) { newestId = legacy.waveId; newestSlot = block * 2; }
             continue;
@@ -78,10 +75,7 @@ bool waveEventStore::begin() {
                 commitHeader footer;
                 const bool committed = read(block, firstPage + 31, &footer, sizeof(footer), readQueue) && validCommit(footer) &&
                     footer.waveId == page.waveId && footer.formatVersion == version;
-                if (committed) {
-                    committedSlots[slotIndex / 8] |= 1U << (slotIndex % 8);
-                    cacheRecentLinks(footer, block, firstPage);
-                }
+                if (committed) committedSlots[slotIndex / 8] |= 1U << (slotIndex % 8);
                 if (!newestId || int32_t(page.waveId - newestId) > 0) { newestId = page.waveId; newestSlot = slotIndex; }
             } else {
                 bool programmed = false;
@@ -142,21 +136,34 @@ void waveEventStore::publish(const uint8_t* payload, uint64_t firstUs, uint16_t 
 }
 
 // Encola el primer cruce firstUs sin esperar a confirmacion ni bloquear MeterTask.
-void waveEventStore::trigger(uint64_t firstUs) {
-    if (paused || !saveEnabled) return;
-    nvsHoldUntilMs = millis() + 2000U;
+bool waveEventStore::trigger(uint64_t firstUs, bool confirmed) {
+    if (paused || isRecordingPaused() || !saveEnabled || !firstUs) return false;
     command item; item.startUs = firstUs;
+    if ((!confirmed && uxQueueSpacesAvailable(commands) <= 4) || xQueueSend(commands, &item, 0) != pdTRUE) {
+        ++triggerDrops;
+        return false;
+    }
+    nvsHoldUntilMs = millis() + 2000U;
+    xTaskNotifyGive(task);
+    return true;
+}
+
+// Encola el vinculo exacto de una pagina FAST, sin esperar a que Wave termine.
+void waveEventStore::confirmRef(uint32_t waveId, uint32_t eventId, uint64_t rootUs, uint64_t unixUs) {
+    if (paused || !waveId || !eventId) return;
+    command item; item.eventId = eventId; item.waveId = waveId;
+    item.rootUs = rootUs; item.unixUs = unixUs;
     if (xQueueSend(commands, &item, 0) != pdTRUE) ++triggerDrops;
     else xTaskNotifyGive(task);
 }
 
-// Encola la vinculacion durable; sus tiempos provienen del mismo reloj que la adquisicion.
-void waveEventStore::confirm(uint32_t eventId, uint64_t startUs, uint64_t endUs, uint64_t rootUs, uint64_t unixUs, uint8_t eventMask) {
-    if (paused || !eventId || !(eventMask & (1U | (wavePointMask.load() << 1)))) return;
-    command item; item.eventId = eventId; item.startUs = startUs; item.endUs = endUs;
-    item.rootUs = rootUs; item.unixUs = unixUs;
-    if (xQueueSend(commands, &item, 0) != pdTRUE) ++triggerDrops;
-    else xTaskNotifyGive(task);
+// Encola el cruce de un FAST durable; rootUs/unixUs permiten enlazarlo al escribir el cierre Wave.
+bool waveEventStore::confirmCrossing(uint64_t crossingUs, uint32_t eventId, uint64_t rootUs, uint64_t unixUs) {
+    if (paused || !crossingUs || !eventId) return false;
+    command item; item.eventId = eventId; item.startUs = crossingUs; item.rootUs = rootUs; item.unixUs = unixUs;
+    if (xQueueSend(commands, &item, 0) != pdTRUE) { ++triggerDrops; return false; }
+    xTaskNotifyGive(task);
+    return true;
 }
 
 // Copia la instantanea ya publicada por el guardador a dest.
@@ -188,7 +195,11 @@ void waveEventStore::applyConfig(bool enabled, uint8_t pointMask) { saveEnabled 
 // Espera queue sin liberar anticipadamente el puntero que sigue usando NandIoService.
 bool waveEventStore::waitIo(QueueHandle_t queue) {
     NandIoResult result;
-    while (xQueueReceive(queue, &result, pdMS_TO_TICKS(100)) != pdTRUE) vTaskDelay(1);
+    uint8_t waited = 0;
+    while (xQueueReceive(queue, &result, pdMS_TO_TICKS(100)) != pdTRUE) {
+        if (waited < 5 && ++waited == 5) DIAG_WARN(DiagnosticModule::storage, "Wave: NAND no responde desde hace 500 ms");
+        vTaskDelay(1);
+    }
     return result.success;
 }
 
@@ -213,8 +224,27 @@ int8_t waveEventStore::freeSlot() {
 }
 
 // Congela prehistoria y el paquete parcial al primer cruce triggerUs; no borra destinos aqui.
-void waveEventStore::startCapture(uint64_t triggerUs) {
-    if (active >= 0) return;
+void waveEventStore::startCapture(uint64_t triggerUs, uint32_t previousId) {
+    if (isRecordingPaused()) return;
+    if (active >= 0) {
+        const auto& capture = pending[active];
+        const uint64_t endUs = packetIndex == dataPages ? capture.commit.endUs + 125ULL : capture.firstUs ?
+            capture.firstUs + dataPages * pageUs : capture.commit.triggerUs + dataPages * pageUs - metrics.actualPreMs * 1000U;
+        if (!nextTriggerUs && triggerUs >= capture.commit.triggerUs && !capture.failed) {
+            if (needsContinuation(triggerUs, endUs)) {
+                continuationOf = capture.commit.waveId;
+                nextTriggerUs = triggerUs;
+            } else if (triggerUs >= endUs) nextTriggerUs = triggerUs;
+        }
+        else if (nextTriggerUs && triggerUs >= endUs + dataPages * pageUs - continuationMarginUs) ++metrics.droppedTriggers;
+        return;
+    }
+    const bool afterClose = !previousId && lastWaveId && triggerUs >= lastWaveTriggerUs &&
+        triggerUs < lastWaveBoundaryUs;
+    if (afterClose) {
+        if (!needsContinuation(triggerUs, lastWaveBoundaryUs)) return;
+        previousId = lastWaveId;
+    }
     int8_t reference = -1;
     for (uint8_t i = 0; i < 8; ++i) if (!pending[i].used) { reference = i; break; }
     uint16_t slotIndex = UINT16_MAX;
@@ -231,8 +261,10 @@ void waveEventStore::startCapture(uint64_t triggerUs) {
         ++metrics.droppedTriggers; return;
     }
     active = reference;
+    lastSliceMs = millis();
     acquisitionActive = true;
     pendingCapture& capture = pending[active]; capture = pendingCapture{};
+    capture.previousId = previousId;
     capture.used = true; capture.slotIndex = slotIndex; capture.block = slotIndex / 2;
     capture.firstPage = (slotIndex & 1) ? 32 : 0;
     capture.commit.magic = commitMagic; capture.commit.waveId = metrics.nextId++;
@@ -244,7 +276,15 @@ void waveEventStore::startCapture(uint64_t triggerUs) {
     writeCursor = (slotIndex + 1) % (blockCount * 2);
     packetIndex = 0; ++metrics.captures;
     // Congela paginas completas anteriores, conservando la pagina parcial para terminarla al llegar muestras.
-    for (uint8_t i = 0; i < slotCount; ++i) if (i != currentSlot && slots[i].dataBytes == pagePayloadBytes) slots[i].queued = true;
+    const uint64_t preUs = uint64_t(metrics.actualPreMs) * 1000ULL;
+    const uint64_t firstUseful = triggerUs > preUs ? triggerUs - preUs : 0;
+    if (!previousId || afterClose)
+        for (uint8_t i = 0; i < slotCount; ++i) {
+            auto& item = slots[i];
+            if (i != currentSlot && item.dataBytes == pagePayloadBytes &&
+                (afterClose ? item.header.firstUs + 1000ULL >= lastWaveBoundaryUs :
+                    item.header.firstUs + pageUs > firstUseful)) item.queued = true;
+        }
 }
 
 // Divide cada tramo de 16 ms entre paginas de 24 ms y conserva sus tiempos exactos.
@@ -299,7 +339,7 @@ void waveEventStore::writeSlot(uint8_t index, uint8_t* pageBuffer) {
     if (!packetIndex) {
         capture.firstUs = header->firstUs;
         const uint64_t expectedPreUs = uint64_t(metrics.actualPreMs) * 1000;
-        if (header->firstUs > capture.commit.triggerUs || capture.commit.triggerUs - header->firstUs < expectedPreUs)
+        if (!capture.previousId && (header->firstUs > capture.commit.triggerUs || capture.commit.triggerUs - header->firstUs < expectedPreUs))
             header->flags |= prehistoryMissing;
     }
     header->dataCrc = ~item.crcState; header->headerCrc = 0;
@@ -309,24 +349,49 @@ void waveEventStore::writeSlot(uint8_t index, uint8_t* pageBuffer) {
     copyWaveWords(pageBuffer + sizeof(*header), item.words, pagePayloadBytes);
     if (!partition.submitProgramPage(capture.block, capture.firstPage + packetIndex, pageBuffer, pageBytes,
         StoragePriority::high, ioQueue) || !waitIo(ioQueue)) { capture.failed = true; ++metrics.failedWrites; }
-    capture.commit.endUs = header->firstUs + (samplesPerPage - 1) * 125ULL;
-    item.queued = false; item.dataBytes = 0; item.slices = 0;
-    ++packetIndex;
-    if (capture.failed || packetIndex == dataPages) {
-        capture.complete = true; capture.commit.packetCount = packetIndex;
-        capture.deadlineUs = uint64_t(esp_timer_get_time()) + 6000000ULL;
-        for (auto& value : slots) value.queued = false;
-        active = -1;
-        acquisitionActive = false;
+    if (!packetIndex && !capture.failed) {
+        portENTER_CRITICAL(&mutex);
+        auto& ref = recentRefs[recentRefCursor++ % recentRefCount];
+        ref.firstUs = header->firstUs; ref.triggerUs = capture.commit.triggerUs;
+        ref.id = capture.commit.waveId; ref.previousId = capture.previousId; ref.endUs = 0;
+        portEXIT_CRITICAL(&mutex);
     }
+    if (!capture.failed) capture.commit.endUs = header->firstUs + (samplesPerPage - 1) * 125ULL;
+    item.queued = false; item.dataBytes = 0; item.slices = 0;
+    if (!capture.failed) ++packetIndex;
+    if (capture.failed || packetIndex == dataPages) finishActive(packetIndex);
+}
+
+// Termina la adquisicion con pages paginas validas; no pierde el siguiente cruce si falla la anterior.
+void waveEventStore::finishActive(uint8_t pages) {
+    auto& capture = pending[active];
+    const bool full = pages == dataPages;
+    if (full) {
+        serviceCommands();
+        lastWaveId = capture.commit.waveId;
+        lastWaveTriggerUs = capture.commit.triggerUs;
+        lastWaveBoundaryUs = capture.commit.endUs + 125ULL;
+    } else for (auto& value : slots) value.queued = false;
+    portENTER_CRITICAL(&mutex);
+    for (auto& ref : recentRefs) if (ref.id == capture.commit.waveId) ref.endUs = capture.commit.endUs + 125ULL;
+    portEXIT_CRITICAL(&mutex);
+    capture.complete = true; capture.commit.packetCount = pages;
+    capture.deadlineUs = uint64_t(esp_timer_get_time()) + 6000000ULL;
+    const uint64_t nextUs = nextTriggerUs;
+    const uint32_t nextOf = full ? continuationOf : 0;
+    continuationOf = 0; nextTriggerUs = 0;
+    active = -1;
+    acquisitionActive = false;
+    if (nextUs) startCapture(nextUs, nextOf);
+    if (active < 0) for (auto& value : slots) value.queued = false;
 }
 
 // Confirma en una pagina final; sin enlace deja la captura huerfana para la proxima vuelta.
 void waveEventStore::sealPending(uint64_t nowUs, uint8_t* pageBuffer) {
     for (auto& capture : pending) {
-        if (!capture.used || !capture.complete || nowUs < capture.deadlineUs) continue;
+        if (!capture.used || !capture.complete || (!capture.commit.linkCount && nowUs < capture.deadlineUs)) continue;
         bool committed = false;
-        if (!capture.failed && capture.commit.linkCount) {
+        if (capture.commit.packetCount && capture.commit.linkCount) {
             capture.commit.crc = crc32(&capture.commit, offsetof(commitHeader, crc));
             memset(pageBuffer, 0xff, 2048); memcpy(pageBuffer, &capture.commit, sizeof(capture.commit));
             committed = partition.submitProgramPage(capture.block, capture.firstPage + 31, pageBuffer, 2048,
@@ -338,7 +403,6 @@ void waveEventStore::sealPending(uint64_t nowUs, uint8_t* pageBuffer) {
         if (committed) committedSlots[capture.slotIndex / 8] |= 1U << (capture.slotIndex % 8);
         slotState[capture.slotIndex] = 2;
         blockState[capture.block] = slotState[capture.block * 2] == 2 && slotState[capture.block * 2 + 1] == 2 ? 0 : 1;
-        if (committed) cacheRecentLinks(capture.commit, capture.block, capture.firstPage);
         portEXIT_CRITICAL(&mutex);
         capture.used = false;
     }
@@ -346,7 +410,7 @@ void waveEventStore::sealPending(uint64_t nowUs, uint8_t* pageBuffer) {
 
 // Mantiene cuatro bloques ya borrados; no inicia borrados mientras captura ni sobre una descarga.
 void waveEventStore::reserveBlocks() {
-    if (active >= 0 || paused) return;
+    if (active >= 0 || paused || isRecordingPaused()) return;
     uint16_t erased = 0, candidate = UINT16_MAX;
     portENTER_CRITICAL(&mutex);
     for (uint16_t i = 0; i < blockCount; ++i)
@@ -367,6 +431,7 @@ void waveEventStore::reserveBlocks() {
     if (erasedOk) {
         for (uint8_t half = 0; half < 2; ++half) {
             const uint16_t index = candidate * 2 + half;
+            for (auto& ref : recentRefs) if (ref.id == ids[index]) ref = waveFastRef{};
             ids[index] = 0; slotState[index] = 0; slotVersion[index] = 0;
             committedSlots[index / 8] &= ~(1U << (index % 8));
         }
@@ -375,16 +440,48 @@ void waveEventStore::reserveBlocks() {
     if (!erasedOk) ++metrics.failedWrites;
 }
 
-// Vincula item por solapamiento temporal: el retorno puede disparar Wave antes de alcanzar el estado normal.
+// Registra el vinculo exacto de item si su cierre todavia no se ha escrito.
 void waveEventStore::linkEvent(const command& item) {
-    if (!item.eventId || item.endUs < item.startUs) return;
     for (auto& capture : pending) {
-        if (!capture.used || capture.commit.endUs < item.startUs || capture.commit.triggerUs > item.endUs) continue;
+        if (!capture.used || capture.commit.waveId != item.waveId) continue;
         bool duplicate = false;
         for (uint8_t i = 0; i < capture.commit.linkCount; ++i) if (capture.commit.links[i].eventId == item.eventId) duplicate = true;
         if (duplicate) continue;
         if (capture.commit.linkCount == 4) { ++metrics.droppedTriggers; continue; }
         capture.commit.links[capture.commit.linkCount++] = eventLink{item.eventId, item.rootUs, item.unixUs};
+    }
+}
+
+// Atiende el lote que ya estaba en cola para no demorar la toma de muestras.
+void waveEventStore::serviceCommands() {
+    command item;
+    for (uint8_t count = 0; count < 16 && xQueueReceive(commands, &item, 0) == pdTRUE; ++count) {
+        if (!item.eventId) startCapture(item.startUs);
+        else if (item.waveId) linkEvent(item);
+        else {
+            lateLink* free = nullptr;
+            for (auto& link : lateLinks) if (!link.item.eventId) { free = &link; break; }
+            if (free) { free->item = item; free->receivedMs = millis(); }
+            else ++metrics.droppedTriggers;
+        }
+    }
+}
+
+// Revisa los cruces confirmados durante 1,6 s; nowMs es el reloj monotono del guardador.
+void waveEventStore::serviceLateLinks(uint32_t nowMs) {
+    if (uint32_t(nowMs - lastLateLinkCheckMs) < 16U) return;
+    lastLateLinkCheckMs = nowMs;
+    for (auto& link : lateLinks) {
+        if (!link.item.eventId) continue;
+        waveFastRef matches[2]{};
+        references(&link.item.startUs, 1, nullptr, 0, matches);
+        for (const auto& ref : matches) if (ref.id) {
+            command item = link.item; item.waveId = ref.id; linkEvent(item);
+        }
+        const auto& base = matches[0];
+        const uint64_t end = base.endUs ? base.endUs : base.firstUs + dataPages * pageUs;
+        if ((base.id && (matches[1].id || !needsContinuation(link.item.startUs, end))) ||
+            uint32_t(nowMs - link.receivedMs) >= 1600U) link.item.eventId = 0;
     }
 }
 
@@ -396,11 +493,7 @@ void waveEventStore::run() {
     for (;;) {
         if (paused) { workerPaused = true; vTaskDelay(1); continue; }
         workerPaused = false;
-        command item;
-        while (xQueueReceive(commands, &item, 0) == pdTRUE) {
-            if (!item.eventId) { startCapture(item.startUs); continue; }
-            linkEvent(item);
-        }
+        serviceCommands();
         for (uint8_t count = 0; count < 3; ++count) {
             bool available = false;
             portENTER_CRITICAL(&mutex);
@@ -409,12 +502,18 @@ void waveEventStore::run() {
             if (published != consumed) { copyWaveWords(&buffer.sample, &acquisition[consumed % 3], sizeof(slice)); ++consumed; available = true; }
             portEXIT_CRITICAL(&mutex);
             if (!available) break;
+            lastSliceMs = millis();
             appendSlice(buffer.sample);
         }
         int8_t queued = -1;
         for (uint8_t i = 0; i < slotCount; ++i) if (slots[i].queued &&
             (queued < 0 || slots[i].order < slots[queued].order)) queued = i;
         if (queued >= 0) writeSlot(queued, buffer.page);
+        else if (active >= 0 && uint32_t(millis() - lastSliceMs) >= 200U) {
+            ++metrics.gaps;
+            finishActive(packetIndex);
+        }
+        serviceLateLinks(millis());
         sealPending(esp_timer_get_time(), buffer.page);
         reserveBlocks();
         if (queued < 0 && active < 0)
@@ -451,66 +550,28 @@ bool waveEventStore::prepareFormat() {
 void waveEventStore::finishFormat(bool success) {
     portENTER_CRITICAL(&mutex);
     for (auto& query : indexQueries) query = indexQuery{};
-    memset(recentWaveLinks, 0, sizeof(recentWaveLinks));
-    recentWaveLinkCursor = 0;
+    for (auto& ref : recentRefs) ref = waveFastRef{};
+    recentRefCursor = 0;
     portEXIT_CRITICAL(&mutex);
     if (!success) { metrics.enabled = false; return; }
     memset(ids, 0, sizeof(ids)); memset(slotState, 0, sizeof(slotState)); memset(slotVersion, 0, sizeof(slotVersion));
     memset(committedSlots, 0, sizeof(committedSlots));
     memset(blockState, 1, sizeof(blockState));
     for (auto& capture : pending) capture = pendingCapture{};
+    for (auto& link : lateLinks) link = lateLink{};
     for (auto& item : slots) { item.dataBytes = 0; item.slices = 0; item.queued = false; }
     if (commands) xQueueReset(commands);
     consumed = published; active = -1; currentSlot = 0; writeCursor = 0;
+    continuationOf = 0; nextTriggerUs = 0;
+    lastWaveId = 0; lastWaveTriggerUs = lastWaveBoundaryUs = 0;
     acquisitionActive = false; nvsHoldUntilMs = 0;
     // Los IDs no se reciclan al formatear: evita asociar una captura Wave anterior al FAST nuevo.
     if (task) { metrics.enabled = true; paused = false; }
 }
 
-// Busca un enlace reciente sin leer NAND; eventId/unixUs identifican el FAST y dest recibe la Wave.
-bool waveEventStore::lookupRecentWaveLink(uint32_t eventId, uint64_t unixUs, waveIndexSnapshot& dest) {
-    bool found = false;
-    dest = waveIndexSnapshot{};
-    portENTER_CRITICAL(&mutex);
-    for (auto& cached : recentWaveLinks) {
-        if (cached.eventId != eventId || cached.unixUs != unixUs) continue;
-        const waveIndexEntry& entry = cached.entry;
-        const uint16_t slotIndex = uint16_t(entry.block * 2U + (entry.page == 32 ? 1U : 0U));
-        const bool valid = entry.id && entry.block < blockCount && (entry.page == 0 || entry.page == 32) &&
-            slotIndex < blockCount * 2U && ids[slotIndex] == entry.id && slotState[slotIndex] == 2 &&
-            (committedSlots[slotIndex / 8] & (1U << (slotIndex % 8))) && blockState[entry.block] != 2 && blockState[entry.block] != 3;
-        if (valid) {
-            dest.entries[0] = entry;
-            dest.count = 1;
-            found = true;
-        } else cached.eventId = 0;
-        break;
-    }
-    portEXIT_CRITICAL(&mutex);
-    return found;
-}
-
-// Guarda los enlaces de un commit en el indice RAM; block/firstPage ubican la captura.
-void waveEventStore::cacheRecentLinks(const waveEventFormat::commitHeader& commit, uint16_t block, uint8_t firstPage) {
-    for (uint8_t index = 0; index < commit.linkCount; ++index) {
-        recentWaveLink& cached = recentWaveLinks[recentWaveLinkCursor];
-        const auto& link = commit.links[index];
-        cached.eventId = link.eventId;
-        cached.unixUs = link.unixUs;
-        cached.entry.id = commit.waveId;
-        cached.entry.block = block;
-        cached.entry.page = firstPage;
-        cached.entry.version = commit.formatVersion;
-        cached.entry.triggerUs = commit.triggerUs;
-        cached.entry.endUs = commit.endUs;
-        recentWaveLinkCursor = uint8_t((recentWaveLinkCursor + 1U) % recentWaveLinkCount);
-    }
-}
-
 // Obtiene o inicia la consulta eventId/unixUs; dest recibe una instantanea acotada sin leer NAND.
 waveIndexStatus waveEventStore::lookup(uint32_t eventId, uint64_t unixUs, waveIndexSnapshot& dest) {
     if (paused || !task) return waveIndexStatus::unavailable;
-    if (lookupRecentWaveLink(eventId, unixUs, dest)) return waveIndexStatus::ready;
     const uint32_t now = millis();
     waveIndexStatus status = waveIndexStatus::busy;
     portENTER_CRITICAL(&mutex);
@@ -538,6 +599,13 @@ waveIndexStatus waveEventStore::lookup(uint32_t eventId, uint64_t unixUs, waveIn
 
 // Busca una cabecera por turno en la tarea Wave; no usa el pin reservado a las descargas.
 void waveEventStore::serviceIndex() {
+    bool pending = false;
+    portENTER_CRITICAL(&mutex);
+    for (const auto& item : indexQueries) if (item.status == waveIndexStatus::pending) { pending = true; break; }
+    portEXIT_CRITICAL(&mutex);
+    if (!pending) return;
+    dataReadGuard channel;
+    if (!channel) return;
     indexQuery* query = nullptr;
     uint16_t slotIndex = 0;
     portENTER_CRITICAL(&mutex);
@@ -571,10 +639,84 @@ void waveEventStore::serviceIndex() {
         entry.id = commit.waveId; entry.block = block; entry.page = firstPage; entry.version = format;
         entry.triggerUs = commit.triggerUs; entry.endUs = commit.endUs;
     }
-    if (!valid || query->cursor == blockCount * 2 || query->result.count == 8) {
+    if (!valid || query->cursor == blockCount * 2 || query->result.count == sizeof(query->result.entries) / sizeof(query->result.entries[0])) {
         query->completedMs = millis(); query->status = valid ? waveIndexStatus::ready : waveIndexStatus::failed;
     }
     portEXIT_CRITICAL(&mutex);
+}
+
+// Busca id en los slots v2, aun cuando falte el cierre; dest recibe la ubicacion.
+waveIndexStatus waveEventStore::locate(uint32_t id, waveIndexEntry& dest) {
+    if (!id || paused) return waveIndexStatus::unavailable;
+    portENTER_CRITICAL(&mutex);
+    waveIndexStatus status = waveIndexStatus::empty;
+    for (uint16_t i = 0; i < blockCount * 2U; ++i) {
+        if (ids[i] != id || slotVersion[i] != version || !slotState[i] || blockState[i / 2] >= 2) continue;
+        dest.id = id; dest.block = i / 2; dest.page = uint8_t(i % 2 * 32); dest.version = version;
+        status = slotState[i] == 2 ? waveIndexStatus::ready : waveIndexStatus::pending;
+        break;
+    }
+    portEXIT_CRITICAL(&mutex);
+    return status;
+}
+
+// Lee el indice RAM de slot evitando contar dos veces un bloque Wave v1.
+bool waveEventStore::catalogSlot(uint16_t slot, waveIndexEntry& dest, bool& pending) {
+    if (paused || slot >= blockCount * 2U) return false;
+    portENTER_CRITICAL(&mutex);
+    const bool occupied = slotState[slot] && blockState[slot / 2] != 2 &&
+        (!(slot & 1U) || slotVersion[slot - 1] != legacyVersion);
+    if (occupied) {
+        dest.id = ids[slot]; dest.block = slot / 2; dest.page = uint8_t(slot % 2 * 32);
+        dest.version = slotVersion[slot]; pending = slotState[slot] == 1;
+    }
+    portEXIT_CRITICAL(&mutex);
+    return occupied;
+}
+// Llena solo los lugares de la proxima pagina; ids contiene las referencias ya escritas.
+void waveEventStore::references(const uint64_t* times, uint8_t count, const uint32_t* ids, uint8_t idCount, waveFastRef (&dest)[2]) {
+    if (paused) return;
+    uint8_t output = 0;
+    portENTER_CRITICAL(&mutex);
+    for (uint8_t i = 0; i < count && output < 2; ++i) {
+        const uint64_t time = times[i];
+        const waveFastRef* base = nullptr;
+        for (const auto& ref : recentRefs) {
+            if (!ref.id || (time < ref.firstUs && (ref.previousId || time + 1000ULL < ref.triggerUs)) ||
+                time >= (ref.endUs ? ref.endUs : ref.firstUs + dataPages * pageUs)) continue;
+            if (!base || ref.firstUs > base->firstUs) base = &ref;
+        }
+        if (!base) continue;
+        const waveFastRef* follow = nullptr;
+        if (needsContinuation(time, base->endUs ? base->endUs : base->firstUs + dataPages * pageUs))
+            for (const auto& ref : recentRefs) {
+                if (ref.previousId == base->id && time + 1000ULL >= ref.triggerUs) { follow = &ref; break; }
+            }
+        const waveFastRef* matches[] = {base, follow};
+        for (const auto* ref : matches) {
+            if (!ref || output == 2) continue;
+            bool duplicate = false, hasParent = false;
+            for (uint8_t j = 0; j < idCount; ++j) {
+                duplicate |= ids[j] == ref->id;
+                hasParent |= ids[j] == ref->previousId;
+            }
+            for (uint8_t j = 0; j < output; ++j) {
+                duplicate |= dest[j].id == ref->id;
+                hasParent |= dest[j].id == ref->previousId;
+            }
+            if (!duplicate) {
+                dest[output] = *ref;
+                if (!hasParent) dest[output].previousId = 0;
+                ++output;
+            }
+        }
+    }
+    portEXIT_CRITICAL(&mutex);
+}
+
+// Los estados siempre son elegibles con guardado activo; mask tambien contiene los tipos puntuales.
+bool waveEventStore::allows(uint8_t mask) const {
+    return !paused && saveEnabled && (mask & (1U | (wavePointMask.load() << 1)));
 }
 
 // Fija bloque, media captura e identificador contra el borrado circular.
@@ -600,12 +742,30 @@ void waveCapturePublish(const uint8_t* payload, uint64_t firstUs, uint16_t flags
     if (auto* store = mountedWaveStore.load()) store->publish(payload, firstUs, flags);
 }
 // Solicita captura en firstUs sin acoplar MeterTask al administrador de almacenamiento.
-void waveCaptureTrigger(uint64_t firstUs) { if (auto* store = mountedWaveStore.load()) store->trigger(firstUs); }
+bool waveCaptureTrigger(uint64_t firstUs, bool confirmed) {
+    if (auto* store = mountedWaveStore.load()) return store->trigger(firstUs, confirmed);
+    return false;
+}
+
+// Entrega un cruce para el FAST durable, sin esperar la escritura de Wave.
+bool waveCaptureConfirmCrossing(uint64_t crossingUs, uint32_t eventId, uint64_t rootUs, uint64_t unixUs) {
+    if (auto* store = mountedWaveStore.load()) return store->confirmCrossing(crossingUs, eventId, rootUs, unixUs);
+    return false;
+}
 // Permite al loop principal diferir NVS sin reservar memoria ni esperar una cola.
 bool waveCaptureBusy() { auto* store = mountedWaveStore.load(); return store && store->isAcquiring(); }
 // Evita lecturas y empaquetado sin consumidor durante el montaje inicial; sin parametros.
 bool waveCaptureReady() { return mountedWaveStore.load() != nullptr; }
-// Enlaza un FAST durable y su referencia temporal con las capturas provisionales que le corresponden.
-void waveCaptureConfirm(uint32_t eventId, uint64_t startUs, uint64_t endUs, uint64_t rootUs, uint64_t unixUs, uint8_t eventMask) {
-    if (auto* store = mountedWaveStore.load()) store->confirm(eventId, startUs, endUs, rootUs, unixUs, eventMask);
+// Copia a dest las Wave de times, omitiendo los idCount enlaces persistidos de ids.
+void waveCaptureReferences(const uint64_t* times, uint8_t count, const uint32_t* ids, uint8_t idCount, waveFastRef (&dest)[2]) {
+    if (auto* store = mountedWaveStore.load()) store->references(times, count, ids, idCount, dest);
+}
+// Consulta si mask habilita oscilografia para este tipo de cruce.
+bool waveCaptureAllows(uint8_t mask) {
+    auto* store = mountedWaveStore.load();
+    return !isRecordingPaused() && store && store->allows(mask);
+}
+// Envia la referencia durable waveId del evento FAST con sus relojes.
+void waveCaptureConfirmRef(uint32_t waveId, uint32_t eventId, uint64_t rootUs, uint64_t unixUs) {
+    if (auto* store = mountedWaveStore.load()) store->confirmRef(waveId, eventId, rootUs, unixUs);
 }

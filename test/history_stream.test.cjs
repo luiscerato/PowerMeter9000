@@ -14,6 +14,11 @@ const timingHelper = source.slice(source.indexOf('static void recordHistoryTimin
 const harness = `
 #include <cstdint>
 #include <cstddef>
+struct readCopyGuard {
+    constexpr explicit readCopyGuard(bool& held) : locked(!held) {}
+    constexpr explicit operator bool() const {return locked;}
+    bool locked;
+};
 constexpr int pdPASS=1;
 using TickType_t=uint32_t;
 constexpr TickType_t pdMS_TO_TICKS(uint32_t value) {return value;}
@@ -32,7 +37,7 @@ struct Reader {
     size_t currentLength=0,currentOffset=0,totalBytes=6144;
     uint32_t sessionId=1,lastConsumerMs=0,bufferWaitStartedUs=0;
     uint32_t nowMs=10,nextDelayMs=0,eachDelayMs=0;
-    bool active=true,producerFailed=false,waitingForBuffer=false;
+    bool active=true,producerFailed=false,waitingForBuffer=false,consumerCopying=false;
     int readyQueue=1,freeQueue=2,historyReadMetricsMux=0;
     uint8_t next=0,queued=3,freed=0;
     Metrics historyReadMetrics,sessionMetrics;
@@ -80,6 +85,7 @@ constexpr bool check() {
     Reader timeout;timeout.nextDelayMs=30;
     if(timeout.copyChunk(out,5000,0,1)!=RESPONSE_TRY_AGAIN || !timeout.active || timeout.nowMs!=30)return false;
     if(timeout.historyReadTimings.queue.maxUs!=20000)return false;
+    if(timeout.lastConsumerMs!=0)return false;
     if(timeout.copyChunk(out,5000,0,1)!=5000 || timeout.nowMs!=40)return false;
     Reader cap;uint8_t big[6000]{};
     if(cap.copyChunk(big,6000,0,1)!=5744)return false;
@@ -89,6 +95,9 @@ static_assert(check(),"Streaming continuo sin perder bytes, con espera de cola a
 `;
 assert.doesNotMatch(method,/vTaskDelay|new |malloc/);
 assert.match(method,/pdMS_TO_TICKS\(waitedMs < 20 \? 20 - waitedMs : 0\)/);
+assert.match(header,/bufferCount = 1/);
+assert.doesNotMatch(source,/xTaskCreatePinnedToCore|readTaskLoop|readTaskEntry/);
+assert.match(source,/void HistoryReadSession::poll\(\)[\s\S]*?xQueueReceive\(completionQueue, &result, 0\)/);
 const output=path.join('.pio','build','history-stream-test.cpp');
 fs.mkdirSync(path.dirname(output),{recursive:true});fs.writeFileSync(output,harness);
 execFileSync(path.join(process.env.USERPROFILE,'.platformio/packages/toolchain-xtensa-esp32/bin/xtensa-esp32-elf-g++.exe'),['-std=c++14','-fsyntax-only',output],{stdio:'inherit'});

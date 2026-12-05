@@ -16,6 +16,8 @@ void WebFsStore::configure(NandPartition& bankA, NandPartition& bankB)
 	if (!lookupMutex) lookupMutex = xSemaphoreCreateMutexStatic(&lookupMutexStorage);
 	if (!readResultQueue)
 		readResultQueue = xQueueCreateStatic(1, sizeof(NandIoResult), readResultQueueData, &readResultQueueStorage);
+	if (!uploadQueue)
+		uploadQueue = xQueueCreateStatic(1, sizeof(NandIoResult), uploadQueueData, &uploadQueueStorage);
 }
 
 // Lee el estado de ambos bancos y selecciona la imagen valida mas reciente; sin parametros.
@@ -62,26 +64,31 @@ void WebFsStore::getInfo(WebFsInfo& info) const
 	if (lookupMutex) xSemaphoreGive(lookupMutex);
 }
 
-// Busca una entrada ordenada por path en la imagen activa; path identifica el recurso y file recibe su metadata.
-bool WebFsStore::findFile(const char* path, WebFsFile& file)
+// Busca path en el banco activo; file recibe la entrada y busy distingue un fallo temporal.
+bool WebFsStore::findFile(const char* path, WebFsFile& file, bool& busy)
 {
 	file = WebFsFile{};
+	busy = false;
 	uint8_t bankIndexValue = 0;
-	if (!path || !bankIndex(mountedBank, bankIndexValue) || !lookupMutex || !readResultQueue) return false;
-	if (isBankFormatting(bankIndexValue)) return false;
-	if (xSemaphoreTake(lookupMutex, pdMS_TO_TICKS(750)) != pdTRUE) return false;
-	BankState& bank = banks[bankIndexValue];
-	bool found = false;
-	if (isBankFormatting(bankIndexValue)) {
+	if (!path || !lookupMutex || !readResultQueue) return false;
+	if (xSemaphoreTake(lookupMutex, 0) != pdTRUE) {
+		busy = true;
+		return false;
+	}
+	if (!bankIndex(mountedBank, bankIndexValue) || isBankFormatting(bankIndexValue)) {
 		xSemaphoreGive(lookupMutex);
 		return false;
 	}
+	BankState& bank = banks[bankIndexValue];
+	bool found = false;
 	uint16_t low = 0, high = bank.header.fileCount;
 	while (low < high) {
 		const uint16_t middle = uint16_t(low + (high - low) / 2);
 		WebFsFormat::FileEntry entry{};
-		if (!readImageBytes(bank, bank.header.tableOffset + uint32_t(middle) * sizeof(entry),
-			reinterpret_cast<uint8_t*>(&entry), sizeof(entry))) break;
+		if (!readLookupEntry(bank, bank.header.tableOffset + uint32_t(middle) * sizeof(entry), entry)) {
+			busy = true;
+			break;
+		}
 		entry.path[WebFsFormat::pathSize - 1] = 0;
 		const int comparison = strcmp(path, entry.path);
 		if (!comparison) {
@@ -102,15 +109,19 @@ bool WebFsStore::findFile(const char* path, WebFsFile& file)
 
 // Lee una pagina logica de imagen usando la cola indicada; bank, pageIndex, data y completionQueue describen la lectura.
 bool WebFsStore::readImagePage(WebFsBank bank, uint32_t pageIndex, uint8_t* data, QueueHandle_t completionQueue,
-	uint32_t requestId) const
+	uint32_t requestId, nandReadTicket* readTicket) const
 {
 	uint8_t index = 0;
-	if (!data || !completionQueue || !bankIndex(bank, index) || isBankFormatting(index) || !banks[index].valid) return false;
+	if (!data || !completionQueue || !bankIndex(bank, index) || !lookupMutex ||
+		xSemaphoreTake(lookupMutex, pdMS_TO_TICKS(30)) != pdTRUE) return false;
 	uint16_t block = 0;
 	uint8_t page = 0;
-	if (!translateImagePage(banks[index], pageIndex, block, page)) return false;
-	return banks[index].partition->submitReadPage(block, page, 0, data, WebFsFormat::pageSize,
-		StoragePriority::low, completionQueue, requestId);
+	const bool submitted = !isBankFormatting(index) && banks[index].valid &&
+		translateImagePage(banks[index], pageIndex, block, page) &&
+		banks[index].partition->submitReadPage(block, page, 0, data, WebFsFormat::pageSize,
+			StoragePriority::low, completionQueue, requestId, nullptr, readTicket);
+	xSemaphoreGive(lookupMutex);
+	return submitted;
 }
 
 // Devuelve el banco elegido al montar una imagen valida; sin parametros.
@@ -154,7 +165,7 @@ bool WebFsStore::preparePartitionFormat(WebFsBank bank)
 	if (!bankIndex(bank, index) || !lookupMutex || xSemaphoreTake(lookupMutex, 0) != pdTRUE) return false;
 	portENTER_CRITICAL(&formatMutex);
 	const uint8_t bit = uint8_t(1U << index);
-	const bool available = !(formattingBanks & bit) && upload.result != WebFsUploadResult::inProgress;
+	const bool available = !(formattingBanks & bit) && !uploadReserved;
 	if (available) formattingBanks |= bit;
 	portEXIT_CRITICAL(&formatMutex);
 	xSemaphoreGive(lookupMutex);
@@ -183,152 +194,94 @@ void WebFsStore::finishPartitionFormat(WebFsBank bank, bool success)
 	if (lookupMutex) xSemaphoreGive(lookupMutex);
 }
 
-// Inicia una carga hacia el banco no activo; totalBytes es el tamano exacto del cuerpo HTTP.
-bool WebFsStore::beginUpload(uint32_t totalBytes)
+// Inicia una carga hacia el banco inactivo; totalBytes mide la imagen y page es el buffer de trabajo.
+bool WebFsStore::beginUpload(uint32_t totalBytes, uint8_t* page)
 {
-	if (upload.result == WebFsUploadResult::inProgress) {
+	if (!page || !totalBytes || totalBytes % WebFsFormat::pageSize || !lookupMutex || !uploadQueue ||
+		xSemaphoreTake(lookupMutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+	const auto target = mountedBank == WebFsBank::a ? WebFsBank::b : WebFsBank::a;
+	uint8_t targetIndex = 0;
+	if (uploadReserved || isBankFormatting(0) || isBankFormatting(1) || !bankIndex(target, targetIndex) ||
+		totalBytes > imageCapacity(target)) {
+		xSemaphoreGive(lookupMutex);
 		return false;
 	}
-	if (!lookupMutex || xSemaphoreTake(lookupMutex, 0) != pdTRUE) return false;
-	uploadLockHeld = true;
+	uploadReserved = true;
+	uploadBank = banks[targetIndex];
+	uploadSequence = isMounted() ? banks[targetIndex ^ 1U].commit.sequence + 1U : 1U;
+	xSemaphoreGive(lookupMutex);
 	upload = WebFsUploadInfo{};
 	upload.totalBytes = totalBytes;
-	upload.targetBank = mountedBank == WebFsBank::a ? WebFsBank::b : WebFsBank::a;
-	uint8_t targetIndex = 0;
-	if (!bankIndex(upload.targetBank, targetIndex) || isBankFormatting(targetIndex)) {
-		upload.result = WebFsUploadResult::busy;
-		xSemaphoreGive(lookupMutex);
-		uploadLockHeld = false;
-		return false;
-	}
-	upload.result = totalBytes ? WebFsUploadResult::inProgress : WebFsUploadResult::invalidImage;
-	uploadHeader = WebFsFormat::ImageHeader{};
-	delete[] uploadPage;
-	uploadPage = new (std::nothrow) uint8_t[WebFsFormat::pageSize];
-	if (!uploadPage) {
-		upload.result = WebFsUploadResult::nandError;
-		xSemaphoreGive(lookupMutex);
-		uploadLockHeld = false;
-		return false;
-	}
+	upload.targetBank = target;
+	upload.result = WebFsUploadResult::inProgress;
+	uploadPage = page;
 	uploadCrc = 0xFFFFFFFFU;
-	uploadPageBytes = 0;
 	uploadPrepared = false;
 	return upload.result == WebFsUploadResult::inProgress;
 }
 
-// Copia y programa fragmentos HTTP por paginas NAND; data y length describen el siguiente tramo consecutivo.
-bool WebFsStore::appendUpload(const uint8_t* data, size_t length)
+// Programa el contenido actual del buffer prestado como la siguiente pagina; sin parametros.
+bool WebFsStore::appendUploadPage()
 {
-	if (!data || upload.result != WebFsUploadResult::inProgress || uint64_t(upload.receivedBytes) + length > upload.totalBytes) {
+	if (!uploadPage || upload.result != WebFsUploadResult::inProgress || upload.receivedBytes >= upload.totalBytes) {
 		upload.result = WebFsUploadResult::invalidImage;
 		return false;
 	}
-	while (length) {
-		const size_t count = min(length, size_t(WebFsFormat::pageSize - uploadPageBytes));
-		memcpy(uploadPage + uploadPageBytes, data, count);
-		uploadCrc = updateCrc32(uploadCrc, data, count);
-		uploadPageBytes += count;
-		upload.receivedBytes += count;
-		data += count;
-		length -= count;
-		if (uploadPageBytes != WebFsFormat::pageSize) continue;
-		if (!uploadPrepared && !prepareUpload()) return false;
-		const uint32_t imagePage = (upload.receivedBytes / WebFsFormat::pageSize) - 1;
-		if (!programUploadPage(imagePage)) {
-			upload.result = WebFsUploadResult::nandError;
-			return false;
-		}
-		uploadPageBytes = 0;
+	if (!uploadPrepared && !prepareUpload()) return false;
+	uploadCrc = updateCrc32(uploadCrc, uploadPage, WebFsFormat::pageSize);
+	if (!programUploadPage(upload.receivedBytes / WebFsFormat::pageSize)) {
+		upload.result = WebFsUploadResult::nandError;
+		return false;
 	}
+	upload.receivedBytes += WebFsFormat::pageSize;
 	return true;
 }
 
 // Verifica los datos programados y confirma el banco cuando la carga termino; sin parametros.
 WebFsUploadResult WebFsStore::finishUpload()
 {
-	if (upload.result != WebFsUploadResult::inProgress) {
-		delete[] uploadPage;
-		uploadPage = nullptr;
-		if (uploadLockHeld) {
-			xSemaphoreGive(lookupMutex);
-			uploadLockHeld = false;
-		}
-		return upload.result;
-	}
-	if (!uploadPrepared || upload.receivedBytes != upload.totalBytes || uploadPageBytes) {
-		upload.result = WebFsUploadResult::invalidImage;
-		delete[] uploadPage;
-		uploadPage = nullptr;
-		if (uploadLockHeld) {
-			xSemaphoreGive(lookupMutex);
-			uploadLockHeld = false;
-		}
-		return upload.result;
-	}
+	if (upload.result != WebFsUploadResult::inProgress) return endUpload(upload.result);
+	if (!uploadPrepared || upload.receivedBytes != upload.totalBytes)
+		return endUpload(WebFsUploadResult::invalidImage);
 	uint8_t index = 0;
-	if (!bankIndex(upload.targetBank, index)) {
-		upload.result = WebFsUploadResult::nandError;
-		delete[] uploadPage;
-		uploadPage = nullptr;
-		if (uploadLockHeld) {
-			xSemaphoreGive(lookupMutex);
-			uploadLockHeld = false;
-		}
-		return upload.result;
-	}
-	BankState& bank = banks[index];
+	if (!bankIndex(upload.targetBank, index)) return endUpload(WebFsUploadResult::nandError);
 	uint32_t verifiedCrc = 0;
-	verifyPage = new (std::nothrow) uint8_t[WebFsFormat::pageSize];
-	if (!verifyPage || !verifyUploadImage(bank, verifiedCrc) || verifiedCrc != ~uploadCrc || !validateTable(bank)) {
-		delete[] verifyPage;
-		verifyPage = nullptr;
-		delete[] uploadPage;
-		uploadPage = nullptr;
-		upload.result = WebFsUploadResult::verificationFailed;
-		if (uploadLockHeld) {
-			xSemaphoreGive(lookupMutex);
-			uploadLockHeld = false;
-		}
-		return upload.result;
-	}
-	delete[] verifyPage;
-	verifyPage = nullptr;
-	if (!writeCommit(bank, verifiedCrc)) {
-		delete[] uploadPage;
-		uploadPage = nullptr;
-		upload.result = WebFsUploadResult::nandError;
-		if (uploadLockHeld) {
-			xSemaphoreGive(lookupMutex);
-			uploadLockHeld = false;
-		}
-		return upload.result;
-	}
-	refresh();
-	delete[] uploadPage;
-	uploadPage = nullptr;
-	upload.result = WebFsUploadResult::completed;
-	if (uploadLockHeld) {
-		xSemaphoreGive(lookupMutex);
-		uploadLockHeld = false;
-	}
-	return upload.result;
+	if (!verifyUploadImage(uploadBank, verifiedCrc) || verifiedCrc != ~uploadCrc || !validateTable(uploadBank, true))
+		return endUpload(WebFsUploadResult::verificationFailed);
+	if (!writeCommit(uploadBank, verifiedCrc)) return endUpload(WebFsUploadResult::nandError);
+	xSemaphoreTake(lookupMutex, portMAX_DELAY);
+	uploadBank.valid = true;
+	banks[index] = uploadBank;
+	mountedBank = upload.targetBank;
+	xSemaphoreGive(lookupMutex);
+	return endUpload(WebFsUploadResult::completed);
 }
 
-// Copia el estado de la carga en curso o terminada; info recibe la instantanea.
-void WebFsStore::getUploadInfo(WebFsUploadInfo& info) const
+// Libera los recursos al terminar la ultima operacion NAND; result describe el final.
+WebFsUploadResult WebFsStore::endUpload(WebFsUploadResult result)
 {
-	info = upload;
+	uploadPage = nullptr;
+	upload.result = result;
+	xSemaphoreTake(lookupMutex, portMAX_DELAY);
+	uploadReserved = false;
+	xSemaphoreGive(lookupMutex);
+	return result;
+}
+
+// Abandona el banco sin publicar un commit; sin parametros.
+void WebFsStore::cancelUpload()
+{
+	endUpload(WebFsUploadResult::cancelled);
 }
 
 // Invalida el commit actual para montar la imagen anterior; sin parametros.
 bool WebFsStore::rollback()
 {
-	if (!lookupMutex || xSemaphoreTake(lookupMutex, pdMS_TO_TICKS(750)) != pdTRUE) return false;
+	if (!lookupMutex || xSemaphoreTake(lookupMutex, 0) != pdTRUE) return false;
 	portENTER_CRITICAL(&formatMutex);
 	const bool bankFormatting = formattingBanks != 0;
 	portEXIT_CRITICAL(&formatMutex);
-	if (bankFormatting) {
+	if (bankFormatting || uploadReserved) {
 		xSemaphoreGive(lookupMutex);
 		return false;
 	}
@@ -343,14 +296,17 @@ bool WebFsStore::rollback()
 		xSemaphoreGive(lookupMutex);
 		return false;
 	}
-	NandIoResult stale;
-	while (xQueueReceive(readResultQueue, &stale, 0) == pdPASS) {}
+	NandIoResult result;
+	if (lookupPending && xQueueReceive(readResultQueue, &result, 0) != pdPASS) {
+		xSemaphoreGive(lookupMutex);
+		return false;
+	}
+	lookupPending = false;
 	const uint32_t requestId = ++nextRequestId;
 	if (!active.partition->submitEraseBlock(active.commitBlock, StoragePriority::low, readResultQueue, requestId)) {
 		xSemaphoreGive(lookupMutex);
 		return false;
 	}
-	NandIoResult result;
 	if (!waitReadResult(requestId, result) || !result.success) {
 		xSemaphoreGive(lookupMutex);
 		return false;
@@ -391,15 +347,16 @@ bool WebFsStore::mountBank(BankState& bank)
 		if (bank.partition->isUsableBlock(block)) ++bank.usableBlocks;
 	bank.commitBlock = findCommitBlock(bank);
 	if (bank.commitBlock == NandPartition::invalidBlock || bank.usableBlocks < 2) return false;
-	NandIoResult stale;
-	while (xQueueReceive(readResultQueue, &stale, 0) == pdPASS) {}
-	uint8_t page[WebFsFormat::pageSize] = {};
-	const uint32_t requestId = ++nextRequestId;
-	if (!bank.partition->submitReadPage(bank.commitBlock, commitPage, 0, page, sizeof(page), StoragePriority::low,
-		readResultQueue, requestId)) return false;
 	NandIoResult result;
+	if (lookupPending) {
+		xQueueReceive(readResultQueue, &result, portMAX_DELAY);
+		lookupPending = false;
+	}
+	const uint32_t requestId = ++nextRequestId;
+	if (!bank.partition->submitReadPage(bank.commitBlock, commitPage, 0,
+		reinterpret_cast<uint8_t*>(&bank.commit), sizeof(bank.commit), StoragePriority::low,
+		readResultQueue, requestId)) return false;
 	if (!waitReadResult(requestId, result) || !result.success) return false;
-	memcpy(&bank.commit, page, sizeof(bank.commit));
 	const uint32_t storedCommitCrc = bank.commit.crc32;
 	bank.commit.crc32 = 0;
 	if (bank.commit.magic != WebFsFormat::commitMagic || bank.commit.formatVersion != WebFsFormat::version ||
@@ -414,7 +371,7 @@ bool WebFsStore::mountBank(BankState& bank)
 }
 
 // Lee bytes consecutivos desde una imagen en un buffer del Store; bank, offset, data y length delimitan el rango.
-bool WebFsStore::readImageBytes(BankState& bank, uint32_t offset, uint8_t* data, size_t length)
+bool WebFsStore::readImageBytes(BankState& bank, uint32_t offset, uint8_t* data, size_t length, bool uploading)
 {
 	if (!data || !length || uint64_t(offset) + length > imageCapacity(bank.partition == banks[0].partition ? WebFsBank::a : WebFsBank::b)) return false;
 	while (length) {
@@ -424,15 +381,45 @@ bool WebFsStore::readImageBytes(BankState& bank, uint32_t offset, uint8_t* data,
 		uint16_t block = 0;
 		uint8_t page = 0;
 		if (!translateImagePage(bank, pageIndex, block, page)) return false;
-		NandIoResult stale;
-		while (xQueueReceive(readResultQueue, &stale, 0) == pdPASS) {}
-		const uint32_t requestId = ++nextRequestId;
-		if (!bank.partition->submitReadPage(block, page, column, data, count, StoragePriority::low, readResultQueue, requestId)) return false;
-		NandIoResult result;
-		if (!waitReadResult(requestId, result) || !result.success || result.transferredBytes != count) return false;
+		const uint32_t requestId = uploading ? 0 : ++nextRequestId;
+		if (!bank.partition->submitReadPage(block, page, column, data, count, StoragePriority::low,
+			uploading ? uploadQueue : readResultQueue, requestId)) return false;
+		if (uploading) {
+			if (!waitUploadResult()) return false;
+		}
+		else {
+			NandIoResult result;
+			if (!waitReadResult(requestId, result) || !result.success || result.transferredBytes != count) return false;
+		}
 		offset += count;
 		data += count;
 		length -= count;
+	}
+	return true;
+}
+
+// Lee una entrada sin prestar la pila a NAND; bank, offset y entry definen origen y salida.
+bool WebFsStore::readLookupEntry(BankState& bank, uint32_t offset, WebFsFormat::FileEntry& entry)
+{
+	NandIoResult result;
+	if (lookupPending && xQueueReceive(readResultQueue, &result, 0) != pdPASS) return false;
+	lookupPending = false;
+	for (size_t copied = 0; copied < sizeof(entry); ) {
+		const uint16_t column = offset % WebFsFormat::pageSize;
+		const size_t count = min(sizeof(entry) - copied, size_t(WebFsFormat::pageSize - column));
+		uint16_t block = 0;
+		uint8_t page = 0;
+		if (!translateImagePage(bank, offset / WebFsFormat::pageSize, block, page)) return false;
+		const uint32_t requestId = ++nextRequestId;
+		if (!bank.partition->submitReadPage(block, page, column, lookupBuffer, count,
+			StoragePriority::low, readResultQueue, requestId)) return false;
+		lookupPending = true;
+		if (!waitReadResult(requestId, result, pdMS_TO_TICKS(20))) return false;
+		lookupPending = false;
+		if (!result.success || result.transferredBytes != count) return false;
+		memcpy(reinterpret_cast<uint8_t*>(&entry) + copied, lookupBuffer, count);
+		offset += count;
+		copied += count;
 	}
 	return true;
 }
@@ -480,17 +467,17 @@ bool WebFsStore::validateHeader(const WebFsFormat::ImageHeader& source, uint32_t
 }
 
 // Relee la tabla y verifica su CRC antes de publicar el banco; bank contiene la cabecera validada.
-bool WebFsStore::validateTable(BankState& bank)
+bool WebFsStore::validateTable(BankState& bank, bool uploading)
 {
-	uint8_t* tablePage = new (std::nothrow) uint8_t[WebFsFormat::pageSize];
+	uint8_t* tablePage = uploading ? uploadPage : new (std::nothrow) uint8_t[WebFsFormat::pageSize];
 	if (!tablePage) return false;
 	uint32_t crc = 0xFFFFFFFFU;
 	uint32_t remaining = bank.header.dataOffset - bank.header.tableOffset;
 	uint32_t offset = bank.header.tableOffset;
 	while (remaining) {
 		const size_t count = min<size_t>(remaining, WebFsFormat::pageSize);
-		if (!readImageBytes(bank, offset, tablePage, count)) {
-			delete[] tablePage;
+		if (!readImageBytes(bank, offset, tablePage, count, uploading)) {
+			if (!uploading) delete[] tablePage;
 			return false;
 		}
 		for (size_t index = 0; index < count; ++index) {
@@ -501,43 +488,41 @@ bool WebFsStore::validateTable(BankState& bank)
 		offset += count;
 		remaining -= count;
 	}
-	delete[] tablePage;
+	if (!uploading) delete[] tablePage;
 	return ~crc == bank.header.tableCrc32;
 }
 
 // Espera un resultado NAND concreto durante el montaje o busqueda; requestId identifica la operacion.
-bool WebFsStore::waitReadResult(uint32_t requestId, NandIoResult& result) const
+bool WebFsStore::waitReadResult(uint32_t requestId, NandIoResult& result, TickType_t ticks) const
 {
-	const TickType_t started = xTaskGetTickCount();
-	TickType_t remaining = pdMS_TO_TICKS(750);
-	while (xQueueReceive(readResultQueue, &result, remaining) == pdPASS) {
-		if (result.requestId == requestId) return true;
-		const TickType_t elapsed = xTaskGetTickCount() - started;
-		if (elapsed >= pdMS_TO_TICKS(750)) break;
-		remaining = pdMS_TO_TICKS(750) - elapsed;
-	}
-	return false;
+	return xQueueReceive(readResultQueue, &result, ticks) == pdPASS && result.requestId == requestId;
+}
+
+// La tarea no recicla su pagina hasta que NAND confirma la operacion; sin parametros.
+bool WebFsStore::waitUploadResult()
+{
+	NandIoResult result;
+	return xQueueReceive(uploadQueue, &result, portMAX_DELAY) == pdPASS && result.success;
 }
 
 // Valida la cabecera inicial y borra el banco inactivo antes de programar datos; sin parametros.
 bool WebFsStore::prepareUpload()
 {
-	memcpy(&uploadHeader, uploadPage, sizeof(uploadHeader));
+	memcpy(&uploadBank.header, uploadPage, sizeof(uploadBank.header));
 	uint8_t index = 0;
 	if (!bankIndex(upload.targetBank, index)) {
 		upload.result = WebFsUploadResult::nandError;
 		return false;
 	}
-	BankState& bank = banks[index];
 	const uint32_t capacity = imageCapacity(upload.targetBank);
-	if (!upload.totalBytes || upload.totalBytes % WebFsFormat::pageSize || !validateHeader(uploadHeader, capacity) ||
-		uploadHeader.imageSize != upload.totalBytes) {
-		upload.result = uploadHeader.imageSize > capacity ? WebFsUploadResult::capacityExceeded : WebFsUploadResult::invalidImage;
+	if (!validateHeader(uploadBank.header, capacity) || uploadBank.header.imageSize != upload.totalBytes) {
+		upload.result = uploadBank.header.imageSize > capacity ? WebFsUploadResult::capacityExceeded : WebFsUploadResult::invalidImage;
 		return false;
 	}
-	bank.valid = false;
-	bank.header = uploadHeader;
-	if (!eraseBank(bank)) {
+	xSemaphoreTake(lookupMutex, portMAX_DELAY);
+	banks[index].valid = false;
+	xSemaphoreGive(lookupMutex);
+	if (!eraseBank(uploadBank)) {
 		upload.result = WebFsUploadResult::nandError;
 		return false;
 	}
@@ -551,12 +536,7 @@ bool WebFsStore::eraseBank(BankState& bank)
 	if (!bank.partition) return false;
 	for (uint16_t block = 0; block < 24; ++block) {
 		if (!bank.partition->isUsableBlock(block)) continue;
-		NandIoResult stale;
-		while (xQueueReceive(readResultQueue, &stale, 0) == pdPASS) {}
-		const uint32_t requestId = ++nextRequestId;
-		if (!bank.partition->submitEraseBlock(block, StoragePriority::low, readResultQueue, requestId)) return false;
-		NandIoResult result;
-		if (!waitReadResult(requestId, result) || !result.success) return false;
+		if (!bank.partition->submitEraseBlock(block, StoragePriority::low, uploadQueue) || !waitUploadResult()) return false;
 	}
 	return true;
 }
@@ -564,19 +544,12 @@ bool WebFsStore::eraseBank(BankState& bank)
 // Programa la pagina actual de carga usando el mapa logico del banco; imagePage identifica la pagina WebFS.
 bool WebFsStore::programUploadPage(uint32_t imagePage)
 {
-	uint8_t index = 0;
-	if (!bankIndex(upload.targetBank, index)) return false;
-	BankState& bank = banks[index];
+	BankState& bank = uploadBank;
 	uint16_t block = 0;
 	uint8_t page = 0;
 	if (!translateImagePage(bank, imagePage, block, page)) return false;
-	NandIoResult stale;
-	while (xQueueReceive(readResultQueue, &stale, 0) == pdPASS) {}
-	const uint32_t requestId = ++nextRequestId;
-	if (!bank.partition->submitProgramPage(block, page, uploadPage, WebFsFormat::pageSize, StoragePriority::low,
-		readResultQueue, requestId)) return false;
-	NandIoResult result;
-	return waitReadResult(requestId, result) && result.success;
+	return bank.partition->submitProgramPage(block, page, uploadPage, WebFsFormat::pageSize, StoragePriority::low,
+		uploadQueue) && waitUploadResult();
 }
 
 // Relee cada pagina escrita y calcula el CRC completo; bank identifica la imagen y crc recibe el valor final.
@@ -584,8 +557,8 @@ bool WebFsStore::verifyUploadImage(BankState& bank, uint32_t& crc)
 {
 	crc = 0xFFFFFFFFU;
 	for (uint32_t offset = 0; offset < upload.totalBytes; offset += WebFsFormat::pageSize) {
-		if (!readImageBytes(bank, offset, verifyPage, WebFsFormat::pageSize)) return false;
-		crc = updateCrc32(crc, verifyPage, WebFsFormat::pageSize);
+		if (!readImageBytes(bank, offset, uploadPage, WebFsFormat::pageSize, true)) return false;
+		crc = updateCrc32(crc, uploadPage, WebFsFormat::pageSize);
 	}
 	crc = ~crc;
 	return true;
@@ -598,9 +571,7 @@ bool WebFsStore::writeCommit(BankState& bank, uint32_t imageCrc)
 	WebFsFormat::BankCommit commit{};
 	commit.magic = WebFsFormat::commitMagic;
 	commit.formatVersion = WebFsFormat::version;
-	const WebFsBank active = mountedBank;
-	uint8_t activeIndex = 0;
-	commit.sequence = bankIndex(active, activeIndex) && banks[activeIndex].valid ? banks[activeIndex].commit.sequence + 1U : 1U;
+	commit.sequence = uploadSequence;
 	commit.imageSize = upload.totalBytes;
 	commit.imageCrc32 = imageCrc;
 	commit.activatedAt = uint32_t(time(nullptr));
@@ -608,13 +579,10 @@ bool WebFsStore::writeCommit(BankState& bank, uint32_t imageCrc)
 	commit.crc32 = WebFsFormat::calculateCrc32(reinterpret_cast<const uint8_t*>(&commit), sizeof(commit));
 	memset(uploadPage, 0xFF, WebFsFormat::pageSize);
 	memcpy(uploadPage, &commit, sizeof(commit));
-	NandIoResult stale;
-	while (xQueueReceive(readResultQueue, &stale, 0) == pdPASS) {}
-	const uint32_t requestId = ++nextRequestId;
 	if (!bank.partition->submitProgramPage(bank.commitBlock, commitPage, uploadPage, WebFsFormat::pageSize,
-		StoragePriority::low, readResultQueue, requestId)) return false;
-	NandIoResult result;
-	return waitReadResult(requestId, result) && result.success;
+		StoragePriority::low, uploadQueue) || !waitUploadResult()) return false;
+	bank.commit = commit;
+	return true;
 }
 
 // Actualiza CRC32 IEEE sin finalizarlo; crc conserva el estado y data/length delimitan los bytes nuevos.

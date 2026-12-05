@@ -182,7 +182,12 @@ Campos permitidos de red (POST parcial, sin `ns`):
 - NTP/hora: `time-start`, `time-dsttime`, `time-minwest`, `time-server`, `time-sync`.
 - MQTT: `mqtt-enabled`, `mqtt-server`, `mqtt-port`, `mqtt-user`, `mqtt-pass`.
 - OTA: `ota-enabled`, `ota-name`, `ota-pass`.
-- Debug remoto: `debug-enabled`, `debug-name`, `debug-pass`.
+- Rescate UDP: `udp-key` (16 a 64 bytes).
+- Rescate UDP local: puerto `4210`, comandos `status` y `restart`.
+  `status` devuelve métricas, el modo de autenticación y un nonce; `restart` responde a ese nonce con HMAC-SHA256.
+  Se usa la clave de rescate UDP configurada, o como alternativa OTA y luego la clave Wi-Fi. Nunca se transmite la clave.
+  UDP no atraviesa Cloudflare Tunnel.
+  Desde PowerShell: `tools/udp_rescue.ps1 -Command status` o `-Command restart`.
 
 Los cambios que no se aplican en caliente pueden indicar `restartRequired`.
 Guardar WiFi puede cortar la propia conexion desde la que se envia la solicitud.
@@ -241,6 +246,7 @@ recibe `time` como parametro del cuerpo POST. `GET /clock?time=...` no la ajusta
 |---|---|---|---|
 | GET | `/debug` | Ninguno | Configuracion logger, modulos, colas, descartes, ocupacion NAND y progreso de formato. |
 | GET | `/debug/recent` | `count=1..16`; opcional `after=<seq>` o `before=<seq>` | Logs recientes RAM en JSON; por defecto 16. No combinar cursores no nulos. |
+| GET | `/debug/memory/allocations` | `slot=<next>`; omitir para empezar | Reservas instrumentadas todavia activas, de a cuatro. `next=0` finaliza. |
 | GET | `/debug/nand` | `count=1..16` | Ultimos logs persistidos NAND en JSON. |
 | GET | `/debug/nand` | `b`, `p`, `o`, `ab`, `ap` y `count` | Continua lectura hacia atras usando todos los campos del cursor `next` anterior. |
 | GET | `/debug/binary` | Sin parametros | Inicia descarga binaria de logs con sesion. |
@@ -250,6 +256,10 @@ recibe `time` como parametro del cuerpo POST. `GET /clock?time=...` no la ajusta
 | POST | `/debug/format` | Ninguno | Borra particion de logs asincronamente. **No exige confirmacion textual.** |
 
 Niveles: `none`/`off`, `error`, `warn`, `info`, `verbose`, `debug`.
+La lista de reservas es una vista en vivo de hasta 24 buffers de historico, FAST,
+diagnostico y WebFS, no del heap global. Cada fila informa propietario, tarea, bytes,
+uptime de creacion y memoria libre medida despues de reservar. `dropped` cuenta
+reservas que no entraron en la tabla desde el arranque. Las filas pueden cambiar entre paginas.
 Para un modulo se admite tambien `level=inherit`. Booleanos de salidas:
 `true/false` o `1/0`. El logger puede necesitar varias partes para un mensaje largo.
 

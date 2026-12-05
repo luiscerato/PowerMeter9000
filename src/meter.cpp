@@ -11,6 +11,7 @@
 #include "storage/wave_event_store.h"
 #include <esp_timer.h>
 #include "memory_diagnostics.h"
+#include "diagnostic_logger.h"
 #include "meter_timing.h"
 #include "event_capture_config.h"
 #include "event_settings.h"
@@ -95,7 +96,11 @@ static std::atomic<bool> meterAcquisitionReady{false}, meterServicesReady{false}
 
 WFBFixedDataRate_t readBuffer[WFB_SAMPLES_PER_CHANNEL / 2];		//Buffer temporal para leer los datos del wavebuffer (7ch*128 samples)
 scopeInfo_t scopeInfo;
-fastRMSData_t halfCycleSamples[fastDataSamplesCount];	//Buffer para 4 segundos de datos half
+#ifdef PM_FAST_RING_BOOT_HEAP
+static fastRMSData_t* halfCycleSamples = nullptr;
+#else
+static fastRMSData_t halfCycleSamples[fastDataSamplesCount];
+#endif
 static uint32_t halfCycleSampleMs[fastDataSamplesCount] = {};
 static uint16_t halfCycleSampleFractionUs[fastDataSamplesCount] = {};
 static uint64_t currentFastUs = 0;
@@ -134,6 +139,14 @@ uint16_t meterGetStackFreeWords()
 // Prepara medicion y crea su unico productor; sin parametros, false indica fallo al crear la tarea.
 bool meterInitAcquisition()
 {
+#ifdef PM_FAST_RING_BOOT_HEAP
+	// El SDK nuevo necesita mas DRAM estatica; el anillo conserva su capacidad en el heap de arranque.
+	if (!halfCycleSamples) halfCycleSamples = new (std::nothrow) fastRMSData_t[fastDataSamplesCount];
+	if (!halfCycleSamples) {
+		DIAG_ERROR(DiagnosticModule::main, "No se pudo reservar el anillo FAST al arrancar");
+		return false;
+	}
+#endif
 	Serial.println("Iniciando ADE9000!");
 	pinMode(pinAdeInt0, INPUT_PULLUP);
 	pinMode(pinAdeInt1, INPUT_PULLUP);
@@ -156,7 +169,7 @@ bool meterInitAcquisition()
 	MeterReadEnergyRegisters();		//Leer los registros de energía
 	meterLoadGridSettings();
 
-	memset(halfCycleSamples, 0, sizeof(halfCycleSamples));
+	memset(halfCycleSamples, 0, sizeof(fastRMSData_t) * fastDataSamplesCount);
 	bl0942.begin(pinBLRx, pinBLTx);
 	if (xTaskCreatePinnedToCore(MeterTask, "meterTask", meterTaskStackBytes,
 		NULL, 10, &meterHandle, APP_CPU_NUM) != pdPASS) return false;
@@ -228,6 +241,7 @@ static void meterPollCapturedEvents(uint32_t sampleMs)
 	if (ade.isCalibrating()) return;
 	meterTimingScope timing(meterTimingPart::events);
 	static fastEventDetector detectors[10];
+	static waveTriggerGate waveStarts[10], waveReturns[10];
 	eventCaptureConfig config;
 	meterGetEventCaptureConfig(config);
 	phaseValues* phases[] = {&meterVals.phaseR, &meterVals.phaseS, &meterVals.phaseT, &meterVals.neutral};
@@ -237,12 +251,24 @@ static void meterPollCapturedEvents(uint32_t sampleMs)
 		const float limit = dip ? gridConfig.phases[phase].lowVoltage : swell ? gridConfig.phases[phase].highVoltage : config.overCurrent;
 		const uint16_t confirmMs = dip ? config.dipConfirmMs : swell ? config.swellConfirmMs : config.overCurrentConfirmMs;
 		fastEventDetector& detector = detectors[index];
-		const bool wasPending = detector.pending, wasRecovering = detector.recovering;
+		const bool wasActive = detector.active;
+		const bool wasRecovering = detector.recovering && detector.lastLimit == limit && detector.lastConfirmMs == confirmMs &&
+			detector.lastHysteresis == (index < 6 ? gridConfig.hysteresis : config.currentHysteresis) &&
+			detector.lastRecoveryMs == gridConfig.recoveryConfirmMs;
 		detector.update(index < 6 ? phases[phase]->FastVrms : phases[phase]->FastIrms,
 			limit, confirmMs, dip, true, sampleMs, index < 6 ? gridConfig.hysteresis : config.currentHysteresis,
 			gridConfig.recoveryConfirmMs);
-		if ((!wasPending && detector.pending) || (!wasRecovering && detector.recovering))
-			waveCaptureTrigger(currentFastUs);
+		const bool waveEnabled = (dip ? config.dipEnabled : swell ? config.swellEnabled : config.overCurrentEnabled) &&
+			waveCaptureAllows(dip ? 2U : swell ? 4U : 8U);
+		if (waveStarts[index].update(waveEnabled && detector.pending && (!detector.active || !wasActive),
+			detector.startedMs, sampleMs, confirmMs))
+			if (uint32_t(sampleMs - detector.startedMs) <= waveTriggerRetryMs &&
+				!waveCaptureTrigger(meterFastTimeUs(detector.startedMs), detector.active)) waveStarts[index].sent = false;
+		const bool returned = wasRecovering && !detector.active;
+		if (waveReturns[index].update(waveEnabled && (detector.recovering || returned), detector.endedMs,
+			sampleMs, gridConfig.recoveryConfirmMs))
+			if (uint32_t(sampleMs - detector.endedMs) <= waveTriggerRetryMs &&
+				!waveCaptureTrigger(meterFastTimeUs(detector.endedMs), returned)) waveReturns[index].sent = false;
 		phaseEvent_t& event = dip ? phases[phase]->voltageDip : swell ? phases[phase]->voltageSwell : phases[phase]->overCurrent;
 		event.setStatus(detector.active, detector.extreme);
 		event.value = detector.extreme;
@@ -349,7 +375,7 @@ void MeterTask(void* arg)
 			waitingTime = runningTime = 0;
 		}
 
-		// Sin salida Serial/RemoteDebug en adquisicion: puede demorar la siguiente lectura Wave.
+		// Sin salida de depuracion en adquisicion: puede demorar la siguiente lectura Wave.
 		// if (EventsCount == 0)
 		// 	debugI("Algo ha ocurrido y no se recibieron interrupciones dentro los 50ms de espera!");
 

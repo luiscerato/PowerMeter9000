@@ -63,11 +63,16 @@ public:
 
 	// Encola una lectura relativa; los parametros describen pagina, rango, buffer, prioridad y finalizacion.
 	bool submitReadPage(uint16_t relativeBlock, uint8_t page, uint16_t column, uint8_t* data, size_t length,
-		StoragePriority priority, QueueHandle_t completionQueue = nullptr, uint32_t requestId = 0, void* context = nullptr) const;
+		StoragePriority priority, QueueHandle_t completionQueue = nullptr, uint32_t requestId = 0,
+		void* context = nullptr, nandReadTicket* readTicket = nullptr) const;
 
 	// Encola una programacion relativa; los parametros describen pagina, buffer, prioridad y finalizacion.
 	bool submitProgramPage(uint16_t relativeBlock, uint8_t page, uint8_t* data, size_t length,
 		StoragePriority priority, QueueHandle_t completionQueue = nullptr, uint32_t requestId = 0, void* context = nullptr) const;
+
+	// Encola un sector de 512 bytes; block y page son relativos, sector va de 0 a 3 y data vive hasta el resultado.
+	bool submitProgramSector(uint16_t block, uint8_t page, uint8_t sector, uint8_t* data, StoragePriority priority,
+		QueueHandle_t completionQueue, uint32_t requestId = 0) const;
 
 	// Encola el borrado de un bloque relativo; priority y completionQueue controlan ejecucion y resultado.
 	bool submitEraseBlock(uint16_t relativeBlock, StoragePriority priority,

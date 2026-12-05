@@ -3,17 +3,48 @@ from pathlib import Path
 Import("env")
 
 
-# Corrige sourcePath antes de compilar: una salida TCP llena debe esperar, sin llamar a malloc(0).
+# Corrige sourcePath antes de compilar para acotar buffers y cerrar respuestas incompletas.
 def patchResponseAllocation(sourcePath):
     source = sourcePath.read_text(encoding="utf-8")
+    originalSource = source
     allocation = "    uint8_t *buf = (uint8_t *)malloc(outLen + headLen);"
-    guarded = "    if (!outLen) {\n      return 0;\n    }\n\n" + allocation
-    if guarded in source:
-        return
-    if source.count(allocation) != 1:
-        raise RuntimeError("Revisar el parche de backpressure para esta version de ESPAsyncWebServer")
-    sourcePath.write_text(source.replace(allocation, guarded), encoding="utf-8")
-    print("ESPAsyncWebServer: TCP sin espacio espera, sin abortar por malloc(0)")
+    guarded = "    if (!outLen) {\n      return 0;\n    }\n\n"
+    capped = """#ifdef ESP32
+    // Cap the temporary heap allocation and the ensuing TCP copy.
+    if (!_chunked && _sendContentLength && outLen > 2 * CONFIG_LWIP_TCP_MSS) {
+      outLen = 2 * CONFIG_LWIP_TCP_MSS;
+    }
+#endif
+"""
+    if capped not in source:
+        if source.count(allocation) != 1:
+            raise RuntimeError("Revisar el parche de backpressure de ESPAsyncWebServer")
+        target = guarded + allocation if guarded + allocation in source else allocation
+        source = source.replace(target, capped + guarded + allocation, 1)
+
+    # request->abort() no cierra un request cuya respuesta ya fue enviada.
+    changes = {
+        '      request->abort();\n      return 0;\n    }\n\n    if (headLen)':
+            '      _state = RESPONSE_FAILED;\n      return 0;\n    }\n\n    if (headLen)',
+        '      outLen = readLen + headLen;\n    }':
+            '      if (!readLen && _sendContentLength && _sentLength < _contentLength) {\n'
+            '        free(buf);\n        _state = RESPONSE_FAILED;\n        return 0;\n'
+            '      }\n      outLen = readLen + headLen;\n    }',
+        '      _writtenLength += request->client()->write((const char *)buf, outLen);':
+            '      const size_t written = request->client()->write((const char *)buf, outLen);\n'
+            '      if (written != outLen) {\n        free(buf);\n'
+            '        _state = RESPONSE_FAILED;\n        return 0;\n'
+            '      }\n      _writtenLength += written;',
+    }
+    for old, new in changes.items():
+        if new in source:
+            continue
+        if source.count(old) != 1:
+            raise RuntimeError("Revisar el cierre de respuestas incompletas de ESPAsyncWebServer")
+        source = source.replace(old, new, 1)
+    if source != originalSource:
+        sourcePath.write_text(source, encoding="utf-8")
+        print("ESPAsyncWebServer: reserva TCP acotada y cierre de respuestas incompletas")
 
 
 # Cuenta avisos de congestion de AsyncTCP; sourcePath es el archivo de la dependencia a parchear.

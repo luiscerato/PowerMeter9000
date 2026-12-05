@@ -1,14 +1,16 @@
 #pragma once
 
 #include <Arduino.h>
+#include "../capture_policy.h"
 
 namespace GridEventFormat {
-constexpr uint8_t version = 4;
+constexpr uint8_t legacyVersion = 4, version = 5;
 constexpr uint16_t pageSize = 2048;
 constexpr uint8_t minPagesPerEvent = 3;
 constexpr uint8_t maxPagesPerEvent = 5;
-constexpr uint8_t preTriggerSamples = 113;
-constexpr uint8_t continuationSamples = 118;
+constexpr uint8_t waveRefsPerPage = 2, maxWaveRefs = waveRefsPerPage * maxPagesPerEvent;
+constexpr uint8_t preTriggerSamples = eventPreSamples;
+constexpr uint8_t continuationSamples = eventContinuationSamples;
 constexpr uint8_t transitionsPerPage = 12;
 constexpr uint8_t maxTransitions = transitionsPerPage * (maxPagesPerEvent - 1);
 constexpr uint8_t timestampEstimated = 1U << 0;
@@ -20,6 +22,7 @@ constexpr uint8_t preTriggerMissing = 1U << 4;
 constexpr uint8_t packedFastRms = 1U << 5; // 16 bytes: tiempo de 16 bits y ocho canales de 14 bits.
 constexpr uint8_t recordsDropped = 1U << 6;
 constexpr uint8_t synthetic = 1U << 7;
+constexpr uint8_t lateWaveLookup = 0x40; // Bandera en transitionCount de la ultima pagina v5.
 constexpr uint16_t unavailableVoltage = UINT16_MAX;
 
 enum class Subject : uint8_t { phaseR, phaseS, phaseT, neutral, grid };
@@ -115,13 +118,25 @@ struct __attribute__((packed)) ContinuationHeader {
 	uint8_t pageIndex;
 	uint8_t pageCount;
 	uint8_t sampleCount;
-	uint8_t transitionCount; // bits 0..6 cantidad; bit 7 indica entradas omitidas.
+	uint8_t transitionCount; // bits 0..5 cantidad; bit 6 Wave tardia; bit 7 entradas omitidas.
 	uint16_t pageCrc16;
 };
 static_assert(sizeof(ContinuationHeader) == 10, "Unexpected Grid continuation header size");
 
 constexpr size_t rootSampleOffset = sizeof(ListHeader) + sizeof(SettingsSnapshot) + sizeof(MeterSnapshot);
 constexpr size_t continuationSampleOffset = sizeof(ContinuationHeader) + transitionsPerPage * sizeof(Transition);
+
+struct __attribute__((packed)) WaveRef { uint32_t id; uint16_t timing; };
+struct __attribute__((packed)) WaveRefs { uint64_t epoch; WaveRef refs[waveRefsPerPage]; };
+static_assert(sizeof(WaveRefs) == 20, "Unexpected FAST Wave extension size");
+
+// Offset de primera muestra respecto a FAST, en pasos de 250 us; bit alto: continuacion.
+inline bool encodeWaveRef(WaveRef& ref, uint32_t id, int64_t offsetUs, bool continuation) {
+	const int64_t ticks = (offsetUs + (offsetUs < 0 ? -125 : 125)) / 250;
+	if (ticks < -2048 || ticks > 30719) return false;
+	ref = {id, uint16_t((ticks + 2048) | (continuation ? 0x8000 : 0))};
+	return true;
+}
 
 // Empaqueta sujeto, estado anterior y estado actual en el formato compartido de 16 bits.
 inline uint16_t packSubjectAndStates(Subject subject, uint8_t previousState, uint8_t currentState)

@@ -112,6 +112,19 @@ public:
 	// Devuelve el servicio que ejecuta operaciones fisicas; sin parametros.
 	NandIoService& ioService();
 
+	// Reserva el mapa de particiones durante una carga a WebFS; sin parametros.
+	bool reserveWebFsUpload();
+	// Permite formatear nuevamente al terminar la carga WebFS; sin parametros.
+	void releaseWebFsUpload();
+
+	// Excluye formateos y publicaciones WebFS mientras se prepara un reinicio de recuperacion.
+	bool reserveNetworkRecovery();
+	// Devuelve la reserva si la web se recupera antes del reinicio.
+	void releaseNetworkRecovery();
+
+	// Opera solo sobre la pagina de prueba; operation indica la accion, sector va de 0 a 3 y data mide 512 bytes.
+	bool runSectorTest(NandOperation operation, uint8_t sector, uint8_t* data);
+
 	// Devuelve el escritor del historico para registrar muestras ya empaquetadas.
 	HistoryStore& history();
 
@@ -125,6 +138,9 @@ public:
 
 	// Devuelve el Store de imagenes web A/B montadas sobre NAND.
 	WebFsStore& webFs();
+
+	// Devuelve la subregion reservada de Consumo; archive selecciona archivo o anillo de un minuto.
+	NandPartition& consumptionPartition(bool archive) { return archive ? consumptionArchive : consumptionFast; }
 
 	// Copia estado, capacidades y metricas para diagnostico; status recibe la instantanea.
 	void getStatus(StorageManagerStatus& status) const;
@@ -163,6 +179,9 @@ private:
 	NandPartition gridPartition;
 	GridEventStore gridEventStore;
 	NandPartition diagnosticPartition;
+	NandPartition consumptionFast;
+	NandPartition consumptionArchive;
+	uint16_t sectorTestBlock = NandPartition::invalidBlock;
 	DiagnosticStore diagnosticStore;
 	NandPartition webBankAPartition;
 	NandPartition webBankBPartition;

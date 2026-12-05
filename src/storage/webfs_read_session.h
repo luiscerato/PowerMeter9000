@@ -34,16 +34,16 @@ private:
 	uint16_t firstColumn = 0;
 	size_t totalBytes = 0;
 	size_t producedBytes = 0;
-	std::atomic<bool> active{false}, producerFailed{false};
-	uint32_t sessionId = 0;
+	std::atomic<bool> active{false}, producerFailed{false}, consumerCopying{false}, taskRunning{false};
+	std::atomic<uint32_t> sessionId{0}, lastConsumerMs{0};
 	QueueHandle_t freeQueue = nullptr;
 	QueueHandle_t readyQueue = nullptr;
 	QueueHandle_t completionQueue = nullptr;
+	nandReadTicket readTicket;
 	StaticQueue_t freeQueueStorage, readyQueueStorage, completionQueueStorage;
 	uint8_t freeQueueData[bufferCount] = {};
 	uint8_t readyQueueData[bufferCount] = {};
 	uint8_t completionQueueData[sizeof(NandIoResult)] = {};
-	TaskHandle_t taskHandle = nullptr;
 
 	// Entra a la tarea que precarga paginas NAND; parameter identifica esta sesion.
 	static void readTaskEntry(void* parameter);

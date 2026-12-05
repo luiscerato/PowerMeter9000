@@ -27,7 +27,13 @@ function createNetworkSettingsHtml() {
     html+='</div><p class="small text-muted mb-0">En modo estación, si no conecta durante 30 segundos se habilita este AP, visible aunque se haya marcado oculto. Sin SSID configurado se habilita de inmediato. La IP predeterminada es 192.168.4.1. Sigue intentando conectarse y cierra el AP tras 30 segundos conectado, cuando ya no tiene clientes.</p></div>'+
         '<div class="settingsGroup"><h3>Hora y NTP</h3><label class="form-check mb-2"><input id="net_time-sync" type="checkbox" class="form-check-input">Sincronizar por internet (NTP)</label>'+networkSettingsField('time-server','Servidor NTP')+
         networkSettingsField('time-minwest','Desfase UTC (minutos)','number')+networkSettingsField('time-dsttime','Horario de verano (minutos)','number')+
-        '<p class="small text-muted mb-0">Argentina: −180 minutos, sin horario de verano (0). Al arrancar se toma la hora del RTC; NTP corrige el reloj y sincroniza el RTC cuando hay conexión.</p></div></div></fieldset>'+
+        '<p class="small text-muted mb-0">Argentina: −180 minutos, sin horario de verano (0). Al arrancar se toma la hora del RTC; NTP corrige el reloj y sincroniza el RTC cuando hay conexión.</p></div>'+
+        '<div class="settingsGroup"><h3>Rescate UDP local</h3>'+networkSettingsField('udp-key','Clave de reinicio','password')+
+        '<p class="small text-muted mb-0">Clave de 16 a 64 caracteres. Se usa solo para autorizar reinicios UDP; nunca se transmite. No funciona a través del túnel Cloudflare.</p></div>'+
+        '<div class="settingsGroup" id="networkMqttRecoveryGroup" hidden><h3>Recuperación MQTT</h3>'+
+        '<label class="form-check mb-1"><input id="networkMqttRecovery" type="checkbox" class="form-check-input">Reiniciar tras una hora sin MQTT</label>'+
+        '<p class="small text-muted mb-1">Solo con Wi-Fi conectado. Un reinicio por caída, sin evento FAST de arranque. Si apagás el broker habitualmente, dejalo desactivado.</p>'+
+        '<div id="networkMqttRecoveryStatus" class="small" role="status"></div></div></div></fieldset>'+
         '<button id="networkRestart" type="button" class="btn btn-sm btn-outline-warning mt-2" hidden>Reiniciar para aplicar</button></form>';
     return html;
 }
@@ -37,6 +43,7 @@ function initNetworkSettings() {
     $('#networkSettingsForm').on('submit',saveNetworkSettings);
     $('#networkReload').on('click',()=>loadSettings('network',true));
     $('#networkScan').on('click',scanNetworkSettings);
+    $('#networkMqttRecovery').on('change',saveMqttRecovery);
     $('#networkSettingsFields').on('change','input,select',updateNetworkSettingsControls);
     $('#net_sta-ssid,#net_ap-ssid').attr('maxlength',32);
     $('#net_time-server').attr('maxlength',47);
@@ -66,6 +73,25 @@ function updateNetworkSettingsControls() {
     $('#networkApWarning').toggleClass('d-none',!$('#net_apOpen').prop('checked'));
 }
 
+// Guarda el ajuste por separado; event identifica el checkbox que cambio.
+async function saveMqttRecovery(event) {
+    const control=event.currentTarget, config=networkSettings.config, enabled=control.checked;
+    const status=$('#networkMqttRecoveryStatus');
+    control.disabled=true;
+    try {
+        const saved=await $.ajax({type:'POST',url:board.IP+'/network/mqtt-recovery',
+            headers:{'X-PowerMeter-Maintenance':'1'},data:{enabled:enabled?1:0},timeout:5000});
+        if(saved.enabled!==enabled)throw Error('No se confirmó el cambio.');
+        config.mqttRecovery=enabled;
+        status.text('Guardado.');
+    } catch(error) {
+        control.checked=config.mqttRecovery;
+        status.text('No se confirmó el cambio. Recargá la configuración para verificar.');
+    } finally {
+        control.disabled=false;
+    }
+}
+
 // Lee ajustes y estado sin solicitar las contraseñas guardadas; sin parametros.
 async function loadNetworkSettings() {
     $('#networkSettingsFields, #networkSettingsForm button[type=submit]').prop('disabled',true);
@@ -73,7 +99,11 @@ async function loadNetworkSettings() {
         const config=await $.ajax({url:board.IP+'/network/config?view=setup',cache:false,timeout:10000});
         if(typeof config.staHasPass!=='boolean')throw Error('Actualice el firmware para configurar la red.');
         networkSettings.config=config;
+        $('#networkMqttRecoveryGroup').prop('hidden',typeof config.mqttRecovery!=='boolean');
+        $('#networkMqttRecovery').prop({checked:!!config.mqttRecovery,disabled:!config.mqttEnabled&&!config.mqttRecovery});
+        $('#networkMqttRecoveryStatus').text(config.mqttEnabled?'':'MQTT está deshabilitado en el medidor.');
         for(const key of [...networkTextKeys,'wifi-mode','time-minwest','time-dsttime'])$('#net_'+key).val(config[key]);
+        $('#net_udp-key').val('').attr('placeholder',config.udpHasKey?'Guardada; dejar vacío para conservar':'No configurada');
         for(const key of networkBoolKeys)$('#net_'+key).prop('checked',!!config[key]);
         for(const prefix of ['sta','ap']) {
             $('#net_'+prefix+'-pass').val('').attr('placeholder',config[prefix+'HasPass']?'Guardada; dejar vacío para conservar':'Sin clave guardada');
@@ -91,6 +121,8 @@ async function saveNetworkSettings(event) {
     if(!networkSettings.config || !document.getElementById('networkSettingsForm').reportValidity())return;
     const values={};
     for(const key of [...networkTextKeys,'wifi-mode','time-minwest','time-dsttime'])values[key]=$('#net_'+key).val();
+    const rescueKey=$('#net_udp-key').val();
+    if(rescueKey)values['udp-key']=rescueKey;
     for(const key of networkBoolKeys)values[key]=$('#net_'+key).prop('checked')?'1':'0';
     for(const prefix of ['sta','ap']) {
         const password=$('#net_'+prefix+'-pass').val(),open=$('#net_'+prefix+'Open').prop('checked');

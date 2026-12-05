@@ -25,8 +25,9 @@ struct HistoryReadSessionMetrics {
 // Transmite paginas historicas congeladas; HTTP usa RAM y como maximo 20 ms de espera de cola por llamada.
 class HistoryReadSession {
 public:
-	// Reserva buffers dinamicos y comienza a precargar las paginas descriptas por plan.
-	bool begin(NandPartition& partition, const HistoryReadPlan& plan, const uint8_t* activeSnapshot);
+	// Prepara la descarga; partition y plan definen NAND/rango, activeSnapshot aporta la pagina reciente y owner/callback la liberan.
+	bool begin(NandPartition& partition, const HistoryReadPlan& plan, const uint8_t* activeSnapshot,
+		void* snapshotOwner = nullptr, void (*releaseSnapshotOwner)(void*) = nullptr);
 
 	// Copia destination/maxLength/offset para la respuesta id; devuelve RESPONSE_TRY_AGAIN si NAND aun prepara datos.
 	size_t copyChunk(uint8_t* destination, size_t maxLength, size_t offset, uint32_t id);
@@ -34,8 +35,11 @@ public:
 	// Identifica la respuesta actual; sin parametros, cambia al iniciar cada descarga.
 	uint32_t getId() const;
 
-	// Cancela la respuesta id; la tarea libera sus paginas cuando termina cualquier lectura NAND pendiente.
+	// Cancela la respuesta id; poll libera el buffer cuando termina cualquier lectura NAND pendiente.
 	void cancel(uint32_t id);
+
+	// Avanza una lectura pendiente sin esperar NAND; llamarla periodicamente desde el loop principal.
+	void poll();
 
 	// Indica si la sesion termino y puede reutilizarse para otra descarga.
 	bool isAvailable();
@@ -47,19 +51,29 @@ public:
 	static void getTimings(HistoryReadTimings& output);
 
 private:
-	static constexpr uint8_t bufferCount = 3;
+	static constexpr uint8_t bufferCount = 1;
 	static constexpr size_t pageSize = HistoryFormat::pageSize;
 	NandPartition* source = nullptr;
 	uint8_t* buffers[bufferCount] = {};
-	uint8_t* snapshot = nullptr;
+	const uint8_t* activeSnapshot = nullptr;
+	void* snapshotOwner = nullptr;
+	void (*releaseSnapshotOwner)(void*) = nullptr;
 	uint8_t currentBuffer = bufferCount;
+	uint8_t producerBuffer = bufferCount;
 	size_t currentLength = 0;
 	size_t currentOffset = 0;
 	size_t totalBytes = 0;
 	volatile size_t producedBytes = 0;
-	std::atomic<bool> active{false}, producerFailed{false};
-	uint32_t sessionId = 0;
-	volatile uint32_t lastConsumerMs = 0;
+	std::atomic<bool> active{false}, producerFailed{false}, consumerCopying{false}, taskRunning{false};
+	std::atomic<uint32_t> sessionId{0}, lastConsumerMs{0};
+	uint32_t readRequestId = 0, submitStartedMs = 0, lastReadElapsedUs = 0;
+	uint32_t nandFailureCount = 0, invalidPageCount = 0;
+	uint16_t readBlock = 0;
+	uint8_t readPage = 0;
+	bool readPending = false, producerBufferReady = false;
+	bool submitWaiting = false;
+	uint32_t startedMs = 0;
+	const char* stopReason = "complete";
 	bool waitingForBuffer = false;
 	uint32_t bufferWaitStartedUs = 0;
 	uint16_t nextBlock = 0;
@@ -74,20 +88,17 @@ private:
 	QueueHandle_t freeQueue = nullptr;
 	QueueHandle_t readyQueue = nullptr;
 	QueueHandle_t completionQueue = nullptr;
+	nandReadTicket readTicket;
 	StaticQueue_t freeQueueStorage, readyQueueStorage, completionQueueStorage;
 	uint8_t freeQueueData[bufferCount] = {};
 	uint8_t readyQueueData[bufferCount] = {};
 	uint8_t completionQueueData[sizeof(NandIoResult)] = {};
-	TaskHandle_t taskHandle = nullptr;
 
-	// Ejecuta el productor FreeRTOS; parameter identifica la sesion a atender.
-	static void readTaskEntry(void* parameter);
-
-	// Lee paginas NAND y las deja disponibles para el callback HTTP; sin parametros.
-	void readTaskLoop();
-
-	// Libera los buffers que existen solo mientras la sesion esta activa; sin parametros.
+	// Libera el buffer dinamico y desvincula la pagina activa; sin parametros.
 	void releaseBuffers();
+
+	// Libera el plan que cedio la pagina activa cuando la copia ya no se necesita.
+	void releaseSnapshot();
 
 	// Avanza a la pagina utilizable siguiente; sin parametros.
 	bool advancePage();
