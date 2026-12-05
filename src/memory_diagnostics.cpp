@@ -248,7 +248,7 @@ bool memoryHasRoom(size_t size, size_t margin)
 
 bool memoryHasDownloadRoom(size_t budget)
 {
-    constexpr size_t networkReserve = 20 * 1024;
+    constexpr size_t networkReserve = 8 * 1024;
     constexpr size_t largestDmaReserve = 4 * 1024;
     const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
     const size_t freeDma = heap_caps_get_free_size(caps);
