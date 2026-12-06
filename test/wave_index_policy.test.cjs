@@ -21,6 +21,7 @@ const code = `#include "storage/wave_event_format.h"
 using namespace waveEventFormat;
 #define portENTER_CRITICAL(value) do {} while (0)
 #define portEXIT_CRITICAL(value) do {} while (0)
+struct dataReadGuard { constexpr explicit operator bool() const { return true; } };
 ${block(header, 'enum class waveIndexStatus')};
 ${block(header, 'struct waveIndexEntry')};
 ${block(header, 'struct waveIndexSnapshot')};

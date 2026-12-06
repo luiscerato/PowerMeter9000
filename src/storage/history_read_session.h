@@ -22,7 +22,13 @@ struct HistoryReadSessionMetrics {
 	uint32_t maxBufferWaitUs = 0;
 };
 
-// Transmite paginas historicas congeladas; HTTP usa RAM y como maximo 20 ms de espera de cola por llamada.
+struct HistoryPageTiming {
+	uint32_t requestUs, startedUs, elapsedUs;
+	uint16_t block;
+	uint8_t page, ok;
+};
+
+// Transmite paginas historicas congeladas con espera NAND acotada por llamada HTTP.
 class HistoryReadSession {
 public:
 	// Prepara la descarga; partition y plan definen NAND/rango, activeSnapshot aporta la pagina reciente y owner/callback la liberan.
@@ -38,7 +44,7 @@ public:
 	// Cancela la respuesta id; poll libera el buffer cuando termina cualquier lectura NAND pendiente.
 	void cancel(uint32_t id);
 
-	// Avanza una lectura pendiente sin esperar NAND; llamarla periodicamente desde el loop principal.
+	// Limpia sesiones cerradas o inactivas; no prepara paginas durante una descarga.
 	void poll();
 
 	// Indica si la sesion termino y puede reutilizarse para otra descarga.
@@ -50,32 +56,24 @@ public:
 	// Copia tiempos globales de lectura, preparacion y espera de cola; output recibe la instantanea.
 	static void getTimings(HistoryReadTimings& output);
 
+	// Copia las ultimas lecturas en output; capacity limita la cantidad devuelta.
+	static uint8_t getPageTimings(HistoryPageTiming* output, uint8_t capacity);
+
 private:
-	static constexpr uint8_t bufferCount = 1;
 	static constexpr size_t pageSize = HistoryFormat::pageSize;
 	NandPartition* source = nullptr;
-	uint8_t* buffers[bufferCount] = {};
+	uint8_t* buffer = nullptr;
 	const uint8_t* activeSnapshot = nullptr;
 	void* snapshotOwner = nullptr;
 	void (*releaseSnapshotOwner)(void*) = nullptr;
-	uint8_t currentBuffer = bufferCount;
-	uint8_t producerBuffer = bufferCount;
-	size_t currentLength = 0;
-	size_t currentOffset = 0;
-	size_t totalBytes = 0;
-	volatile size_t producedBytes = 0;
-	std::atomic<bool> active{false}, producerFailed{false}, consumerCopying{false}, taskRunning{false};
+	size_t currentOffset = 0, totalBytes = 0;
+	std::atomic<bool> active{false}, consumerCopying{false}, taskRunning{false};
 	std::atomic<uint32_t> sessionId{0}, lastConsumerMs{0};
-	uint32_t readRequestId = 0, submitStartedMs = 0, lastReadElapsedUs = 0;
+	uint32_t readRequestId = 0, requestedUs = 0;
 	uint32_t nandFailureCount = 0, invalidPageCount = 0;
-	uint16_t readBlock = 0;
-	uint8_t readPage = 0;
-	bool readPending = false, producerBufferReady = false;
-	bool submitWaiting = false;
+	bool readPending = false;
 	uint32_t startedMs = 0;
 	const char* stopReason = "complete";
-	bool waitingForBuffer = false;
-	uint32_t bufferWaitStartedUs = 0;
 	uint16_t nextBlock = 0;
 	uint8_t nextPage = 0;
 	uint32_t nextSequence = 0;
@@ -84,18 +82,19 @@ private:
 	uint32_t fromTimestamp = 0;
 	uint32_t toTimestamp = UINT32_MAX;
 	bool snapshotPending = false;
-	HistoryReadSessionMetrics sessionMetrics;
-	QueueHandle_t freeQueue = nullptr;
-	QueueHandle_t readyQueue = nullptr;
 	QueueHandle_t completionQueue = nullptr;
 	nandReadTicket readTicket;
-	StaticQueue_t freeQueueStorage, readyQueueStorage, completionQueueStorage;
-	uint8_t freeQueueData[bufferCount] = {};
-	uint8_t readyQueueData[bufferCount] = {};
+	StaticQueue_t completionQueueStorage;
 	uint8_t completionQueueData[sizeof(NandIoResult)] = {};
 
 	// Libera el buffer dinamico y desvincula la pagina activa; sin parametros.
 	void releaseBuffers();
+
+	// Encola o recoge una pagina para el callback; budgetUs limita la espera de NAND.
+	bool preparePage(uint32_t budgetUs);
+
+	// Encola la siguiente pagina sin esperar; solo cuando el buffer ya no contiene datos por copiar.
+	bool enqueuePage();
 
 	// Libera el plan que cedio la pagina activa cuando la copia ya no se necesita.
 	void releaseSnapshot();

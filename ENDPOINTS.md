@@ -246,6 +246,7 @@ recibe `time` como parametro del cuerpo POST. `GET /clock?time=...` no la ajusta
 |---|---|---|---|
 | GET | `/debug` | Ninguno | Configuracion logger, modulos, colas, descartes, ocupacion NAND y progreso de formato. |
 | GET | `/debug/recent` | `count=1..16`; opcional `after=<seq>` o `before=<seq>` | Logs recientes RAM en JSON; por defecto 16. No combinar cursores no nulos. |
+| GET | `/debug/history/timings` | Ninguno | Hasta 16 lecturas historicas completadas, con solicitud, inicio de NAND y duracion en microsegundos. `requested` y `started` son uptime de 32 bits; restar con wrap para estimar la espera en cola. |
 | GET | `/debug/memory/allocations` | `slot=<next>`; omitir para empezar | Reservas instrumentadas todavia activas, de a cuatro. `next=0` finaliza. |
 | GET | `/debug/nand` | `count=1..16` | Ultimos logs persistidos NAND en JSON. |
 | GET | `/debug/nand` | `b`, `p`, `o`, `ab`, `ap` y `count` | Continua lectura hacia atras usando todos los campos del cursor `next` anterior. |

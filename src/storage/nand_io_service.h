@@ -56,6 +56,7 @@ struct NandIoResult {
 	uint8_t nandStatus = 0;
 	size_t transferredBytes = 0;
 	uint32_t elapsedUs = 0;
+	uint32_t startedUs = 0;
 };
 
 // Espera el resultado privado de id; shouldCancel indica que el lector ya no necesita la pagina.
@@ -92,9 +93,8 @@ struct NandIoMetrics {
 // Serializa todas las operaciones fisicas de una NAND mediante colas por prioridad.
 class NandIoService {
 public:
-	static constexpr uint8_t highQueueLength = 16;
-	static constexpr uint8_t mediumQueueLength = 8;
-	static constexpr uint8_t lowQueueLength = 4;
+	static constexpr uint8_t highQueueLength = 4;
+	static constexpr uint8_t lowQueueLength = 16;
 
 	// Asocia el servicio con el driver NAND ya inicializado; nandDriver permanece bajo control externo.
 	explicit NandIoService(WinbondSpiNand& nandDriver);
@@ -114,13 +114,10 @@ public:
 private:
 	WinbondSpiNand& nand;
 	QueueHandle_t highQueue = nullptr;
-	QueueHandle_t mediumQueue = nullptr;
 	QueueHandle_t lowQueue = nullptr;
 	StaticQueue_t highQueueStorage;
-	StaticQueue_t mediumQueueStorage;
 	StaticQueue_t lowQueueStorage;
 	uint8_t highQueueData[highQueueLength * sizeof(NandIoRequest)];
-	uint8_t mediumQueueData[mediumQueueLength * sizeof(NandIoRequest)];
 	uint8_t lowQueueData[lowQueueLength * sizeof(NandIoRequest)];
 	TaskHandle_t taskHandle = nullptr;
 	bool running = false;
@@ -136,7 +133,7 @@ private:
 	// Ejecuta el ciclo de seleccion y procesamiento de solicitudes; sin parametros.
 	void storageTaskLoop();
 
-	// Obtiene la siguiente solicitud respetando alta, media y baja prioridad.
+	// Obtiene la siguiente solicitud: alta primero y el resto por orden de llegada.
 	bool dequeueRequest(NandIoRequest& request);
 
 	// Ejecuta una solicitud y publica su resultado; request define la operacion fisica.

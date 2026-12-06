@@ -9,9 +9,8 @@ bool NandIoService::begin(UBaseType_t taskPriority, uint16_t stackWords, BaseTyp
 {
 	if (running || !nand.geometry().blockCount) return false;
 	highQueue = xQueueCreateStatic(highQueueLength, sizeof(NandIoRequest), highQueueData, &highQueueStorage);
-	mediumQueue = xQueueCreateStatic(mediumQueueLength, sizeof(NandIoRequest), mediumQueueData, &mediumQueueStorage);
 	lowQueue = xQueueCreateStatic(lowQueueLength, sizeof(NandIoRequest), lowQueueData, &lowQueueStorage);
-	if (!highQueue || !mediumQueue || !lowQueue) return false;
+	if (!highQueue || !lowQueue) return false;
 
 	running = true;
 	if (xTaskCreatePinnedToCore(storageTaskEntry, "nandIo", stackWords, this, taskPriority, &taskHandle, core) != pdPASS) {
@@ -79,7 +78,6 @@ void NandIoService::storageTaskLoop()
 bool NandIoService::dequeueRequest(NandIoRequest& request)
 {
 	return xQueueReceive(highQueue, &request, 0) == pdPASS ||
-		xQueueReceive(mediumQueue, &request, 0) == pdPASS ||
 		xQueueReceive(lowQueue, &request, 0) == pdPASS;
 }
 
@@ -95,6 +93,7 @@ void NandIoService::processRequest(const NandIoRequest& request)
 	result.requestId = request.requestId;
 	result.context = request.context;
 	const uint32_t startedUs = micros();
+	result.startedUs = startedUs;
 	const uint32_t absolutePage = uint32_t(request.physicalBlock) * nand.geometry().pagesPerBlock + request.page;
 	if (request.operation == NandOperation::programPage || request.operation == NandOperation::programSector ||
 		request.operation == NandOperation::eraseBlock)
@@ -153,7 +152,7 @@ QueueHandle_t NandIoService::queueForPriority(StoragePriority priority) const
 {
 	switch (priority) {
 	case StoragePriority::high: return highQueue;
-	case StoragePriority::medium: return mediumQueue;
+	case StoragePriority::medium: return lowQueue;
 	default: return lowQueue;
 	}
 }

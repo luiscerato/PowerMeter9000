@@ -1349,6 +1349,25 @@ void Init_WebServer()
 		request->send(response);
 	});
 
+	server.on("/debug/history/timings", HTTP_GET, [](AsyncWebServerRequest* request) {
+		if (!requireExactPath(request, "/debug/history/timings")) return;
+		HistoryPageTiming entries[16];
+		const uint8_t count = HistoryReadSession::getPageTimings(entries, 16);
+		String json = "{\"unit\":\"us\",\"clock\":\"uptime32\",\"readings\":[";
+		for (uint8_t i = 0; i < count; ++i) {
+			if (i) json += ',';
+			const auto& item = entries[i];
+			json += "{\"requested\":"; json += item.requestUs;
+			json += ",\"started\":"; json += item.startedUs;
+			json += ",\"duration\":"; json += item.elapsedUs;
+			json += ",\"block\":"; json += item.block;
+			json += ",\"page\":"; json += item.page;
+			json += ",\"ok\":"; json += item.ok ? "true}" : "false}";
+		}
+		json += "]}";
+		request->send(200, "application/json", json);
+	});
+
 	server.on("/debug/recent", HTTP_GET, [](AsyncWebServerRequest* request) {
 		if (!requireExactPath(request, "/debug/recent")) return;
 		uint32_t after = 0, before = 0, requestedCount = 16;
