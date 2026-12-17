@@ -196,7 +196,7 @@ void pollNetworkRecovery(uint32_t now)
 			DIAG_WARN(DiagnosticModule::health, "Recuperacion heap: critico 30 s, libre=%u mayor=%u bytes; preparando reinicio",
 				unsigned(heapSnapshot.total_free_bytes), unsigned(heapSnapshot.largest_free_block));
 		else if (reason == recoveryReason::mqtt)
-			DIAG_WARN(DiagnosticModule::health, "Recuperacion MQTT: 1 h sin broker con Wi-Fi, preparando reinicio");
+			DIAG_WARN(DiagnosticModule::health, "Recuperacion MQTT: 10 min sin broker con Wi-Fi, preparando reinicio");
 		else
 			DIAG_WARN(DiagnosticModule::health, "Recuperacion web: %u fallas de /ping local, preparando reinicio",
 				unsigned(failures.load()));

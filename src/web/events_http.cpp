@@ -188,7 +188,7 @@ void handleStatus(AsyncWebServerRequest* request) {
     const bool ready = storageManager.isReady() && !storageManager.partition(StoragePartitionId::gridEvents).isFormatting() &&
         !storageManager.partition(StoragePartitionId::waveEvents).isFormatting();
     const uint32_t values[] = {settings.revision, settings.nextRevision, uint32_t(settings.state), grid.nextEventId,
-        grid.captureActive, grid.failedEvents, grid.writtenPages, wave.capturing, wave.storedCaptures, wave.occupiedSlots,
+        grid.captureActive, grid.failedEvents, grid.writtenPages, wave.capturing, wave.captures, wave.storedCaptures, wave.occupiedSlots,
         wave.pendingLinks, wave.gaps, wave.failedWrites, wave.committed, wave.orphans, wave.droppedTriggers,
         wave.erasedBlocks, wave.actualPreMs, wave.reservedBytes, wave.enabled, settings.config.waveEnabled,
         ready, uint32_t(fastEpoch), uint32_t(fastEpoch >> 32), uint32_t(waveEpoch), uint32_t(waveEpoch >> 32),
@@ -214,7 +214,7 @@ void handleStatus(AsyncWebServerRequest* request) {
     json.objAppendUInt("last", grid.nextEventId - 1U); json.objAppendBool("busy", grid.captureActive || wave.capturing);
     json.objBegin("grid"); json.objAppendUInt("pages", grid.writtenPages); json.objAppendUInt("fail", grid.failedEvents); json.objEnd();
     json.objBegin("wave"); json.objAppendUInt("count", wave.storedCaptures); json.objAppendUInt("used", wave.occupiedSlots);
-    json.objAppendUInt("slots", wave.totalSlots); json.objAppendBool("on", wave.enabled); json.objAppendUInt("pre", wave.actualPreMs);
+    json.objAppendUInt("slots", wave.totalSlots); json.objAppendUInt("req", wave.captures); json.objAppendBool("on", wave.enabled); json.objAppendUInt("pre", wave.actualPreMs);
     json.objAppendUInt("ram", wave.reservedBytes); json.objAppendUInt("done", wave.committed); json.objAppendUInt("orph", wave.orphans);
     json.objAppendUInt("gaps", wave.gaps); json.objAppendUInt("drop", wave.droppedTriggers); json.objAppendUInt("fail", wave.failedWrites);
     json.objAppendUInt("free", wave.erasedBlocks); json.objAppendUInt("pending", wave.pendingLinks); json.objEnd();

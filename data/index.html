@@ -45,7 +45,7 @@
         </div>
 <script>
 const bootStyles = ["lib/bootstrap.min.css","lib/jquery.simplegauge.css","style.css"];
-const bootScripts = ["lib/jquery-3.6.4.min.js","lib/bootstrap.bundle.min.js","lib/jquery.simplegauge.js","lib/canvasjs.min.js","board.js","device_data_reads.js","chart_tooltips.js","material_icons.js","app_appearance.js","scope.js","scope_fft_vendor.js","scope_fft.js","logs_ui.js","index.js","network_settings.js","history_ui.js","history_cache.js","grid_events_ui.js","event_history_period.js","event_history.js","capture_cache.js","grid_debug_viewer.js","event_history_preview.js","event_statistics.js","wave_events_ui.js","wave_catalog_ui.js","scope_ui.js","home_ui.js","consumption_data.js","consumption_ui.js","script.js"];
+const bootScripts = ["lib/jquery-3.6.4.min.js","lib/bootstrap.bundle.min.js","lib/jquery.simplegauge.js","lib/canvasjs.min.js","board.js","device_data_reads.js","chart_tooltips.js","material_icons.js","app_appearance.js","scope.js","scope_fft_vendor.js","scope_fft.js","logs_ui.js","index.js","network_settings.js","history_ui.js","history_cache.js","grid_events_ui.js","event_history_period.js","event_history.js","capture_cache.js","grid_debug_viewer.js","event_history_preview.js","event_chronology.js","report_store.js","event_report.js","event_statistics.js","line_report.js","line_analysis.js","wave_events_ui.js","wave_catalog_ui.js","scope_ui.js","home_ui.js","consumption_data.js","consumption_ui.js","script.js"];
 // Cambiar esta version cuando cambien las librerias o su formato de distribucion.
 const bootLibraryBuild = "vendor-2";
 let bootLoaded = 0;
@@ -150,6 +150,7 @@ bootApp();
 				<a class="nav-link app-page-link" href="#gridEvents" id="gridEvents-tab" data-page="gridEvents" title="Eventos"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-warning"></use></svg><span class="navLabel">Eventos</span></a>
                 <a class="nav-link app-page-link" href="#waveCatalog" id="waveCatalog-tab" data-page="waveCatalog" title="Oscilografías"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-show_chart"></use></svg><span class="navLabel">Oscilografías</span></a>
                 <a class="nav-link app-page-link" href="#eventHistory" id="eventHistory-tab" data-page="eventHistory" title="Historial"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-list"></use></svg><span class="navLabel">Historial</span></a>
+                <a class="nav-link app-page-link" href="#reports" id="reports-tab" data-page="reports" title="Informes"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-list"></use></svg><span class="navLabel">Informes</span></a>
                 <a class="nav-link app-page-link" href="#scopePage" id="navscope" data-page="scopePage" title="Osciloscopio"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-equalizer"></use></svg><span class="navLabel">Osciloscopio</span></a>
                 <a class="nav-link app-page-link" href="#settings" id="settings-tab" data-page="settings" title="Configuración"><svg class="navIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-settings"></use></svg><span class="navLabel">Configuración</span></a>
             </div>
@@ -614,28 +615,50 @@ bootApp();
                 <div class="tab-pane" id="consumption" role="region" aria-labelledby="consumption-tab">
                     <div class="p-2">
                         <div id="consumptionControls" hidden>
-                            <div id="consumptionRangeControls"></div>
-                            <div class="d-flex align-items-center flex-wrap gap-2 mb-2">
-                            <div class="btn-group btn-group-sm" role="group" aria-label="Energías visibles">
-                                <input class="btn-check" type="checkbox" id="consumptionActive" checked><label class="btn btn-outline-secondary" for="consumptionActive">Activa</label>
-                                <input class="btn-check" type="checkbox" id="consumptionReactive"><label class="btn btn-outline-secondary" for="consumptionReactive">Reactiva</label>
-                                <input class="btn-check" type="checkbox" id="consumptionApparent"><label class="btn btn-outline-secondary" for="consumptionApparent">Aparente</label>
+                            <div class="consumptionToolbar">
+                                <div id="consumptionRangeControls"></div>
+                                <div class="consumptionFilters">
+                                    <div class="btn-group btn-group-sm consumptionEnergyFilters" role="group" aria-label="Energías visibles">
+                                        <input class="btn-check" type="checkbox" id="consumptionActive" checked><label class="btn btn-outline-secondary" for="consumptionActive">Activa</label>
+                                        <input class="btn-check" type="checkbox" id="consumptionReactive"><label class="btn btn-outline-secondary" for="consumptionReactive">Reactiva</label>
+                                        <input class="btn-check" type="checkbox" id="consumptionApparent"><label class="btn btn-outline-secondary" for="consumptionApparent">Aparente</label>
+                                    </div>
+                                    <select id="consumptionPhase" class="form-select form-select-sm" aria-label="Fase de energía activa">
+                                        <option value="-1">Total</option><option value="0">Fase R</option><option value="1">Fase S</option><option value="2">Fase T</option>
+                                    </select>
+                                    <label class="consumptionSplit"><input class="form-check-input" type="checkbox" id="consumptionSplitPhases"> <span>Separar fases</span></label>
+                                    <select id="consumptionGranularity" class="form-select form-select-sm" aria-label="Granularidad de consumo">
+                                        <option value="auto">Automática</option><option value="hour">Por hora</option>
+                                        <option value="day">Por día</option><option value="month">Por mes</option>
+                                    </select>
+                                    <button id="consumptionRefresh" class="btn btn-sm btn-outline-secondary materialIconButton" type="button" title="Actualizar datos y período" aria-label="Actualizar datos y período"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-autorenew"></use></svg></button>
+                                </div>
                             </div>
-                            <select id="consumptionPhase" class="form-select form-select-sm w-auto" aria-label="Fase de energía activa">
-                                <option value="-1">Total</option><option value="0">Fase R</option><option value="1">Fase S</option><option value="2">Fase T</option>
-                            </select>
-                            <button id="consumptionRefresh" class="btn btn-sm btn-outline-secondary materialIconButton" type="button" title="Actualizar" aria-label="Actualizar"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-autorenew"></use></svg></button>
                             <span id="consumptionCheckpoint" class="small text-muted"></span>
-                            </div>
                         </div>
                         <div id="consumptionStatus" class="small text-muted" role="status"></div>
+                        <div id="consumptionSummary" class="table-responsive my-2" aria-live="polite"></div>
+                        <div id="consumptionWarning" class="small text-warning" role="status"></div>
                         <div id="consumptionEmpty" class="small text-muted"></div>
-                        <div id="consumptionChart" class="consumptionChart"></div>
+                        <div class="consumptionChartFrame">
+                            <div id="consumptionChartTools" class="consumptionChartToolbar" role="group" aria-label="Controles de gráfica">
+                                <span id="consumptionChartTitle" class="small fw-semibold"></span>
+                                <button id="consumptionZoom" class="btn btn-sm btn-outline-secondary materialIconButton active" type="button" title="Zoom" aria-label="Zoom" aria-pressed="true"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-zoom_in"></use></svg></button>
+                                <button id="consumptionPan" class="btn btn-sm btn-outline-secondary materialIconButton" type="button" title="Desplazar gráfica" aria-label="Desplazar gráfica" aria-pressed="false"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-open_with"></use></svg></button>
+                                <button id="consumptionResetZoom" class="btn btn-sm btn-outline-secondary materialIconButton" type="button" title="Restablecer zoom" aria-label="Restablecer zoom"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-autorenew"></use></svg></button>
+                                <button id="consumptionExport" class="btn btn-sm btn-outline-secondary materialIconButton" type="button" title="Exportar reporte JSON" aria-label="Exportar reporte JSON"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-save"></use></svg></button>
+                            </div>
+                            <div id="consumptionChart" class="consumptionChart"></div>
+                        </div>
                     </div>
                 </div>
                 <div class="tab-pane" id="settings" role="region" aria-labelledby="settings-tab"></div>
+                <div class="tab-pane" id="reports" role="region" aria-labelledby="reports-tab">
+                    <iframe title="Biblioteca y vista previa de informes"></iframe>
+                </div>
                 <div class="tab-pane" id="eventHistory" role="region" aria-labelledby="eventHistory-tab">
                     <div class="p-2 eventHistoryViewer">
+                        <div class="historyTop">
                         <div class="eventHistoryControls">
                             <select id="eventHistoryPreset" class="form-select form-select-sm" aria-label="Periodo del historial"><option value="">Personalizado</option><option value="today">Hoy</option><option value="yesterday">Ayer</option><option value="thisWeek">Esta semana</option><option value="lastWeek">La semana pasada</option><option value="thisMonth">Este mes</option><option value="lastMonth">El mes pasado</option><option value="thisYear">Este año</option></select>
                             <label class="eventHistoryDate"><span>Desde</span><span id="eventHistoryFromLabel" class="eventHistoryDateValue"></span><input id="eventHistoryFrom" aria-label="Desde" type="datetime-local" step="1"></label>
@@ -652,69 +675,172 @@ bootApp();
                                 <option value="all">Todas</option><option value="4:V">Red</option>
                                 <option value="0:V">Fase R</option><option value="1:V">Fase S</option><option value="2:V">Fase T</option><option value="3:V">Neutro</option>
                             </select>
-                            <button class="btn btn-outline-secondary eventHistoryFilterAll" type="button" data-history-group="all" aria-pressed="true" title="Mostrar todos los tipos">Todos</button>
-                            <button class="btn btn-outline-secondary eventHistoryFilterAll" type="button" data-history-group="none" aria-pressed="false" title="Ocultar todos los tipos">Ninguno</button>
                             <button id="eventHistoryLoad" class="btn btn-primary btn-sm materialIconButton" type="button" title="Analizar / actualizar" aria-label="Analizar / actualizar"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-autorenew"></use></svg></button>
                             <button id="eventHistoryStop" class="btn btn-outline-secondary btn-sm materialIconButton" type="button" disabled title="Detener análisis" aria-label="Detener análisis"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-stop"></use></svg></button>
                         </div>
-                        <div class="eventHistoryFilters" aria-label="Tipos de registros">
-                            <div id="eventHistoryFilterPoints" role="group" aria-label="Eventos de linea"><button class="btn btn-outline-secondary eventHistoryFilterGroup" type="button" data-history-group="points" aria-pressed="false" title="Mostrar solo eventos de linea">Eventos</button></div>
-                            <div id="eventHistoryFilterStates" role="group" aria-label="Estados de linea"><button class="btn btn-outline-secondary eventHistoryFilterGroup" type="button" data-history-group="states" aria-pressed="false" title="Mostrar solo estados de linea">Estados</button></div>
+                        <div class="dropdown historyTypes">
+                            <button class="btn btn-outline-secondary btn-sm dropdown-toggle" id="historyTypeMenu" type="button" data-bs-display="static" data-bs-toggle="dropdown" data-bs-auto-close="outside" aria-expanded="false">Eventos y estados</button>
+                            <div class="dropdown-menu dropdown-menu-end eventHistoryFilters" aria-labelledby="historyTypeMenu">
+                                <div>
+                                    <button class="btn btn-outline-secondary eventHistoryFilterAll" type="button" data-history-group="all" aria-pressed="true" title="Mostrar todos los tipos">Todos</button>
+                                    <button class="btn btn-outline-secondary eventHistoryFilterAll" type="button" data-history-group="none" aria-pressed="false" title="Ocultar todos los tipos">Ninguno</button>
+                                </div>
+                                <div id="eventHistoryFilterPoints" role="group" aria-label="Eventos de linea"><button class="btn btn-outline-secondary eventHistoryFilterGroup" type="button" data-history-group="points" aria-pressed="false" title="Mostrar solo eventos de linea">Eventos</button></div>
+                                <div id="eventHistoryFilterStates" role="group" aria-label="Estados de linea"><button class="btn btn-outline-secondary eventHistoryFilterGroup" type="button" data-history-group="states" aria-pressed="false" title="Mostrar solo estados de linea">Estados</button></div>
+                            </div>
+                        </div>
+                        <button type="button" id="lineReportOpen" class="btn btn-outline-secondary btn-sm linePdf" title="Informe del período" aria-label="Informe del período" disabled></button>
                         </div>
                         </div>
                         <div id="eventHistoryStatus" class="small text-muted my-1" role="status" aria-live="polite">Ultima semana</div>
-                        <div id="eventHistoryCacheStatus" class="small text-muted"></div>
                         <progress id="eventHistoryProgress" class="eventHistoryProgress" max="1" value="0" aria-label="Progreso del analisis"></progress>
                         <div id="eventHistoryWarning" class="alert alert-warning alert-dismissible small py-2 d-none" role="status"><span id="eventHistoryWarningText"></span><button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Cerrar aviso" title="Cerrar aviso"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-close"></use></svg></button></div>
                         <div id="eventHistoryTimeline" class="eventHistoryTimeline" aria-label="Linea temporal por entrada"></div>
                         <div id="eventHistoryAxis" class="eventHistoryAxis small text-muted"></div>
-                        <div class="eventHistoryLegend small"><span data-history-legend="normal" style="--history-color:#6abf91">Normal registrado</span><span data-history-legend="low" style="--history-color:#e3aa2b">Baja tensión</span><span data-history-legend="abnormal" style="--history-color:#f07836">Red anormal</span><span data-history-legend="outage" style="--history-color:#d64b5b">Sin tensión / corte</span><span data-history-legend="high" style="--history-color:#7d5ac7">Alta tensión</span><span data-history-legend="current" style="--history-color:#2878c7">Alta corriente</span><span class="eventHistoryLegendPoint" data-history-legend="dip" style="--history-color:#b67c00">DIP</span><span class="eventHistoryLegendPoint" data-history-legend="swell" style="--history-color:#bb4f91">Swell</span><span class="eventHistoryLegendPoint" data-history-legend="pulse" style="--history-color:#148b9d">Pico de corriente</span><span class="eventHistoryLegendUnknown">Sin datos reconstruidos</span><span class="eventHistoryLegendPartial">Rayado: tramo incierto</span></div>
+                        <div id="historyZoom" hidden>
+                            <div id="historyRail">
+                                <button type="button" data-edge="from" title="Ajustar inicio"></button>
+                                <button type="button" data-edge="pan" title="Desplazar intervalo"></button>
+                                <button type="button" data-edge="to" title="Ajustar final"></button>
+                            </div>
+                            <div class="historyBounds"><span></span><button class="btn btn-link p-0" type="button" title="Restablecer período completo"></button><span></span></div>
+                        </div>
+                        <div class="eventHistoryLegend small">
+                            <div class="historyStatesKey"><b>Estados</b><span data-history-legend="normal">Normal registrado</span><span data-history-legend="low">Baja tensión</span><span data-history-legend="abnormal">Red anormal</span><span data-history-legend="outage">Sin tensión / corte</span><span data-history-legend="high">Alta tensión</span><span data-history-legend="neutral">Anomalía de neutro</span><span data-history-legend="current">Alta corriente</span></div>
+                            <div class="historyPointsKey"><b>Eventos</b><span class="eventHistoryLegendPoint" data-history-legend="dip">DIP</span><span class="eventHistoryLegendPoint" data-history-legend="swell">Swell</span><span class="eventHistoryLegendPoint" data-history-legend="pulse">Pico de corriente</span></div>
+                            <div class="historyMissingKey"><span class="eventHistoryLegendUnknown">Sin datos reconstruidos</span><span class="eventHistoryLegendPartial">Rayado: tramo incierto</span></div>
+                        </div>
                         <div id="eventHistorySummary" class="small text-muted my-1"></div>
                         <div id="eventHistoryNote" class="small text-muted mb-2"></div>
                         <ul class="nav nav-tabs mb-1" role="tablist">
-                            <li class="nav-item" role="presentation"><button id="eventHistoryStats-tab" class="nav-link active" data-bs-toggle="tab" data-bs-target="#eventHistoryStatsPane" type="button" role="tab" aria-selected="true" aria-controls="eventHistoryStatsPane">Estadísticas</button></li>
-                            <li class="nav-item" role="presentation"><button id="eventHistoryEvents-tab" class="nav-link" data-bs-toggle="tab" data-bs-target="#eventHistoryEventsPane" type="button" role="tab" aria-selected="false" aria-controls="eventHistoryEventsPane">Lista</button></li>
+                            <li class="nav-item"><button id="lineSummary-tab" class="nav-link active" data-bs-toggle="tab" data-bs-target="#lineSummary" type="button" role="tab" aria-selected="true">Resumen</button></li>
+                            <li class="nav-item"><button id="eventHistoryStats-tab" class="nav-link" data-bs-toggle="tab" data-bs-target="#eventHistoryStatsPane" type="button" role="tab">Distribución temporal</button></li>
+                            <li class="nav-item"><button id="phaseAnalysis-tab" class="nav-link" data-bs-toggle="tab" data-bs-target="#phaseAnalysis" type="button" role="tab">Análisis por fase</button></li>
+                            <li class="nav-item"><button id="eventHistoryEvents-tab" class="nav-link" data-bs-toggle="tab" data-bs-target="#eventHistoryEventsPane" type="button" role="tab">Registros</button></li>
                         </ul>
                         <div class="tab-content">
+                        <section id="lineSummary" class="tab-pane active" role="tabpanel">
+                            <section id="lineBalance" aria-label="Balance de red del período completo"></section>
+                            <div id="lineTotals"></div>
+                            <div id="lineDetails"></div>
+                        </section>
+                        <section id="phaseAnalysis" class="tab-pane" role="tabpanel">
+                            <div class="lineTools"><div id="phaseSelection" class="lineTools"></div><button type="button" data-line-section="phases" class="btn btn-outline-secondary btn-sm linePdf" title="Exportar análisis por fase" aria-label="Exportar análisis por fase" disabled></button></div>
+                            <div id="phasePlots"></div>
+                        </section>
                         <div id="eventHistoryEventsPane" class="tab-pane" role="tabpanel" aria-labelledby="eventHistoryEvents-tab">
+                            <div class="lineTools">
+                                <select id="historyListMode" aria-label="Formato de la lista" class="form-select form-select-sm w-auto"><option value="list">Cronológico</option><option value="group">Por entrada y tipo</option><option value="matrix">Cronología compacta</option></select>
+                                <label><input type="checkbox" id="lineNormal"> Mostrar tramos normales</label>
+                                <div class="btn-group ms-auto" role="group" aria-label="Exportar registros">
+                                    <button type="button" id="lineCopy" class="btn btn-outline-secondary btn-sm" title="Copiar tabla" aria-label="Copiar tabla"><svg class="controlIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></svg></button>
+                                    <button type="button" id="lineCsv" class="btn btn-outline-secondary btn-sm" title="Descargar CSV" aria-label="Descargar CSV"><svg class="controlIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 2v13m-5-5 5 5 5-5M3 15v6h18v-6"/></svg></button>
+                                    <button type="button" data-line-section="records" class="btn btn-outline-secondary btn-sm linePdf" title="Exportar registros" aria-label="Exportar registros" disabled></button>
+                                </div>
+                            </div>
+                            <div class="lineTools"><div id="recordSelection" class="lineTools"></div><span role="status" id="lineCopyStatus"></span></div>
+                            <div id="linePager" class="lineTools"></div>
+                            <div id="historyMatrix" class="table-responsive"></div>
                             <div id="eventHistoryDetail" class="eventHistoryDetail mb-3 d-none"></div>
                             <div class="table-responsive"><table class="table table-sm eventHistoryTable"><thead><tr><th>Inicio</th><th>Entrada</th><th>Condicion</th><th>Final</th><th>Duracion</th></tr></thead><tbody id="eventHistoryRows"></tbody></table></div>
                         </div>
-                        <section id="eventHistoryStatsPane" class="tab-pane active eventStatistics" role="tabpanel" aria-labelledby="eventHistoryStats-tab">
+                        <section id="eventHistoryStatsPane" class="tab-pane eventStatistics" role="tabpanel" aria-labelledby="eventHistoryStats-tab">
                             <div class="eventStatisticsControls">
-                                <label>Agrupar por<select id="eventStatisticsUnit" class="form-select form-select-sm"><option value="auto">Automatico</option><option value="hour">Hora</option><option value="day">Dia</option><option value="week">Semana</option></select></label>
-                                <div class="eventStatisticsSubjects" role="group" aria-label="Entradas para estadísticas">
-                                    <button class="btn btn-outline-secondary" type="button" data-stat-subject="red" aria-pressed="false">Red</button>
-                                    <button class="btn btn-outline-secondary" type="button" data-stat-subjects="all" aria-pressed="true">Todas</button>
-                                    <button class="btn btn-outline-secondary" type="button" data-stat-subject="0" aria-label="Fase R" aria-pressed="true">R</button>
-                                    <button class="btn btn-outline-secondary" type="button" data-stat-subject="1" aria-label="Fase S" aria-pressed="true">S</button>
-                                    <button class="btn btn-outline-secondary" type="button" data-stat-subject="2" aria-label="Fase T" aria-pressed="true">T</button>
-                                    <button class="btn btn-outline-secondary" type="button" data-stat-subject="3" aria-label="Neutro" aria-pressed="true">N</button>
+                                <label>Agrupar por<select id="eventStatisticsUnit" class="form-select form-select-sm"><option value="auto">Automático</option><option value="hour">Hora</option><option value="day">Día</option><option value="week">Semana</option><option value="month">Mes</option></select></label>
+                                <div class="dropdown">
+                                    <button id="distributionScope" class="btn btn-outline-secondary btn-sm dropdown-toggle" type="button" data-bs-display="static" data-bs-toggle="dropdown" data-bs-auto-close="outside" aria-expanded="false">Red</button>
+                                    <div class="dropdown-menu dropdown-menu-end eventStatisticsSubjects" aria-labelledby="distributionScope">
+                                        <button class="dropdown-item" type="button" data-stat-subject="red" aria-pressed="true">Red completa</button>
+                                        <hr class="dropdown-divider">
+                                        <button class="dropdown-item" type="button" data-stat-subject="0">Fase R</button>
+                                        <button class="dropdown-item" type="button" data-stat-subject="1">Fase S</button>
+                                        <button class="dropdown-item" type="button" data-stat-subject="2">Fase T</button>
+                                        <button class="dropdown-item" type="button" data-stat-subject="3">Neutro</button>
+                                    </div>
                                 </div>
+                                <button type="button" data-line-section="distribution" class="btn btn-outline-secondary btn-sm linePdf" title="Exportar distribución temporal" aria-label="Exportar distribución temporal" disabled></button>
                             </div>
                             <div id="eventStatisticsStatus" class="small text-muted my-1" role="status"></div>
-                            <ul class="nav nav-pills mb-1" role="tablist">
-                                <li class="nav-item" role="presentation"><button id="eventStatisticsCharts-tab" class="nav-link active" data-bs-toggle="tab" data-bs-target="#eventStatisticsChartsPane" type="button" role="tab" aria-selected="true" aria-controls="eventStatisticsChartsPane">Gráficos</button></li>
-                                <li class="nav-item" role="presentation"><button id="eventStatisticsTables-tab" class="nav-link" data-bs-toggle="tab" data-bs-target="#eventStatisticsTablesPane" type="button" role="tab" aria-selected="false" aria-controls="eventStatisticsTablesPane">Tablas</button></li>
-                            </ul>
-                            <div class="tab-content">
-                                <div id="eventStatisticsChartsPane" class="tab-pane active" role="tabpanel" aria-labelledby="eventStatisticsCharts-tab">
-                                    <div id="eventStatisticsChartNotice" class="small text-danger"></div>
-                                    <div class="eventStatisticsChartGrid"><div id="eventStatisticsCountChart"></div><div id="eventStatisticsDurationChart"></div></div>
-                                </div>
-                                <div id="eventStatisticsTablesPane" class="tab-pane" role="tabpanel" aria-labelledby="eventStatisticsTables-tab">
-                                    <div class="table-responsive"><table class="table table-sm eventStatisticsTable"><caption class="visually-hidden">Resumen por entrada</caption><thead><tr id="eventStatisticsSummaryHeader"></tr></thead><tbody id="eventStatisticsSummary"></tbody></table></div>
-                                    <div class="table-responsive"><table class="table table-sm eventStatisticsTable"><caption class="visually-hidden">Detalle por intervalo</caption><thead><tr id="eventStatisticsRowsHeader"></tr></thead><tbody id="eventStatisticsRows"></tbody></table></div>
-                                </div>
+                            <div id="eventStatisticsChartNotice" class="small text-danger"></div>
+                            <div class="eventStatisticsChartGrid">
+                                <section><h3>Cambios de estado por intervalo</h3><div id="eventStatisticsCountChart"></div><div class="table-responsive" id="lineStarts"></div></section>
+                                <section><h3>Eventos puntuales por intervalo</h3><div id="eventStatisticsPointChart"></div><div class="table-responsive" id="linePoints"></div></section>
+                                <section><h3>Tiempo acumulado por estado</h3><div id="eventStatisticsDurationChart"></div><div class="table-responsive" id="lineTimes"></div></section>
                             </div>
+                            <h3>Detalle por intervalo</h3>
+                            <div class="table-responsive"><table class="table table-sm eventStatisticsTable"><caption class="visually-hidden">Detalle por intervalo</caption><thead><tr id="eventStatisticsRowsHeader"></tr></thead><tbody id="eventStatisticsRows"></tbody></table></div>
                             <p id="eventStatisticsNote" class="small text-muted mb-2"></p>
                         </section>
                         </div>
+                        <dialog id="lineReport" aria-labelledby="lineReportTitle">
+                            <form class="d-grid gap-2">
+                                <h3 id="lineReportTitle" class="fs-6 mb-0">Informe del período</h3>
+                                <small id="lineReportPeriod" class="text-muted"></small>
+                                <div class="lineTools"><label><input type="radio" name="mode" value="view" checked> Vista actual</label><label><input type="radio" name="mode" value="custom"> Personalizar</label></div>
+                                <fieldset id="lineOptions" disabled></fieldset>
+                                <small id="lineReportInfo" role="status"></small>
+                                <div class="d-flex gap-2 justify-content-end">
+                                    <button type="button" class="btn btn-outline-secondary btn-sm">Cancelar</button>
+                                    <button type="submit" class="btn btn-primary btn-sm">Generar informe</button>
+                                </div>
+                            </form>
+                        </dialog>
+                        <div class="historyDiagnostics">
+                            <div><span id="historyTimes"></span><div id="eventHistoryCacheStatus"></div></div>
+                            <button type="button" id="historyNoCache" class="btn btn-sm btn-outline-secondary" data-bs-toggle="button" aria-pressed="false" title="Omitir caché en la próxima consulta">Sin caché</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary my-2" data-bs-toggle="modal" data-bs-target="#historyLog">Ver log de descarga</button>
+                        </div>
+                        <div class="modal fade" id="historyLog" tabindex="-1" aria-labelledby="historyLogTitle">
+                            <div class="modal-dialog modal-lg modal-dialog-scrollable"><div class="modal-content">
+                                <div class="modal-header"><h2 class="modal-title fs-6" id="historyLogTitle">Log de descarga</h2><button class="btn-close" type="button" data-bs-dismiss="modal" aria-label="Cerrar"></button></div>
+                                <div class="modal-body"><pre class="small mb-0" style="white-space:pre-wrap;overflow-wrap:anywhere" id="historyLogText"></pre></div>
+                            </div></div>
+                        </div>
                         <div class="modal fade" id="eventHistoryPreview" tabindex="-1" aria-labelledby="eventHistoryPreviewTitle" aria-hidden="true">
                             <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable"><div class="modal-content">
-                                <div class="modal-header gap-2"><h2 id="eventHistoryPreviewTitle" class="modal-title fs-6">Vista previa</h2><button id="eventHistoryPreviewExpand" type="button" class="btn btn-sm btn-outline-secondary materialIconButton ms-auto" title="Pantalla completa" aria-label="Pantalla completa" aria-pressed="false"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-fullscreen"></use></svg></button><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-close"></use></svg></button></div>
+                                <div class="modal-header gap-2">
+                                <div class="btn-group flex-shrink-0">
+                                    <button type="button" class="btn btn-sm btn-outline-secondary materialIconButton flex-shrink-0" data-history-step="-1" title="Anterior en esta línea" aria-label="Anterior en esta línea"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-chevron_left"></use></svg></button>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary materialIconButton flex-shrink-0" data-history-step="1" title="Siguiente en esta línea" aria-label="Siguiente en esta línea"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-chevron_right"></use></svg></button>
+                                </div>
+                                <h2 id="eventHistoryPreviewTitle" class="modal-title fs-6">Vista previa</h2><div id="eventHistoryPreviewInfo"></div>
+                                <div class="btn-group flex-shrink-0">
+                                    <button type="button" class="btn btn-sm btn-outline-secondary" data-report="view" title="Exportar vista" aria-label="Exportar vista"><svg class="controlIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 4H4v16h16v-5M12 12 21 3M13 3h8v8"/></svg></button>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary" data-report="report" title="Informe técnico" aria-label="Informe técnico"><svg class="controlIcon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M3 1h12l6 6v16H3zm2 2v18h14V9h-6V3z"/><text x="5" y="17" font-size="7" font-weight="bold">PDF</text></svg></button>
+                                </div>
+                                <button id="eventHistoryPreviewExpand" type="button" class="btn btn-sm btn-outline-secondary materialIconButton ms-auto" title="Pantalla completa" aria-label="Pantalla completa" aria-pressed="false"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-fullscreen"></use></svg></button><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"><svg class="controlIcon" viewBox="0 0 24 24" aria-hidden="true"><use href="#mi-close"></use></svg></button></div>
                                 <div class="modal-body">
-                                    <div id="eventHistoryPreviewInfo" class="small text-muted mb-2"></div>
+                                    <div id="incidentScope" class="mb-2" hidden>
+                                        <div class="btn-group btn-group-sm" role="group" aria-label="Alcance del análisis">
+                                            <input class="btn-check" type="radio" name="incidentScope" id="scopeState" value="state">
+                                            <label class="btn btn-outline-primary" for="scopeState">Estado seleccionado</label>
+                                            <input class="btn-check" type="radio" name="incidentScope" id="scopeIncident" value="incident">
+                                            <label class="btn btn-outline-primary" for="scopeIncident">Incidente completo</label>
+                                        </div>
+                                        <div id="incidentScopeInfo" class="small text-muted mt-1"></div>
+                                    </div>
+                                    <dialog id="eventReport" class="small" aria-labelledby="reportTitle">
+                                        <h3 id="reportTitle" class="fs-6"></h3>
+                                        <div class="d-flex flex-wrap align-items-end gap-2 py-2">
+                                            <label>Distribución<select id="reportGroup" class="form-select form-select-sm"><option value="screen">Como en pantalla</option><option value="kind">Por magnitud</option><option value="phase">Por fase</option><option value="voltage">Solo tensión</option><option value="current">Solo corriente</option></select></label>
+                                            <label id="reportWindowLabel" hidden>Oscilografía<select id="reportWindow" class="form-select form-select-sm"><option>200 ms</option><option>100 ms</option><option>40 ms</option><option value="0">Completa</option></select></label>
+                                            <label>Calidad de imagen<select id="reportQuality" class="form-select form-select-sm"><option value="png">Original · PNG sin pérdida</option><option value="98">Alta · WebP 98 %</option><option value="95">Compacta · WebP 95 %</option></select></label>
+                                            <label hidden><input type="checkbox" id="reportNeutral"> Incluir neutro (V e I en FAST, I en WAVE)</label>
+                                            <label><input type="checkbox" id="reportFast" checked> FAST RMS</label>
+                                            <label><input type="checkbox" id="reportWave" checked> Oscilografía</label>
+                                            <label><input type="checkbox" id="reportSummary"> Incluir resumen</label>
+                                            <label>Cronología<select id="reportTimeline" class="form-select form-select-sm"><option value="compact">Compacta</option><option value="full">Completa</option><option value="none">No incluir</option></select></label>
+                                            <fieldset class="w-100 border-top pt-2" id="reportExtras">
+                                                <legend class="fs-6">Anexos</legend>
+                                                <label><input type="checkbox" id="reportFirst"> Mediciones iniciales</label>
+                                                <label><input type="checkbox" id="reportLast"> Mediciones finales</label>
+                                                <label><input type="checkbox" id="reportSettings"> Condiciones de detección</label>
+                                            </fieldset>
+                                            <button type="button" class="btn btn-outline-secondary btn-sm" id="reportCancel">Cancelar</button>
+                                            <button type="button" class="btn btn-primary btn-sm ms-auto" id="reportOpen" disabled>Generar vista previa</button>
+                                        </div>
+                                        <div id="reportMessage" role="status"></div>
+                                    </dialog>
                                     <div class="d-flex flex-wrap gap-2 align-items-center mb-2" role="group" aria-label="Navegacion del evento">
                                         <div id="eventHistoryPreviewSections" class="d-flex flex-wrap gap-1" role="group" aria-label="Tramos con muestras"></div>
                                         <button id="eventHistoryPreviewFull" class="btn btn-sm btn-outline-secondary" type="button" aria-pressed="false">Ver todo</button>
@@ -730,6 +856,8 @@ bootApp();
                                     <div id="eventHistoryPreviewFast" class="eventHistoryPreviewChart d-none"></div>
                                     <div id="eventHistoryPreviewWaveStatus" class="small text-muted" role="status"></div>
                                     <div id="eventHistoryPreviewWave" class="eventHistoryPreviewChart d-none"></div>
+                                    <select id="previewListMode" aria-label="Cronología del evento" class="form-select form-select-sm w-auto mb-2"><option value="compact">Cronología compacta</option><option value="full">Cronología completa</option></select>
+                                    <div id="previewMatrix" class="table-responsive"></div>
                                     <table id="eventHistoryPreviewRecords" class="table table-sm small mb-2 d-none" aria-label="Ocurrencias del tramo">
                                         <thead><tr><th scope="col">Relativo</th><th scope="col">Fecha y hora</th><th scope="col">Ocurrencia</th></tr></thead><tbody></tbody>
                                     </table>

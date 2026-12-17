@@ -84,6 +84,11 @@ public:
 	uint8_t getEntries(uint32_t fromId, uint32_t toId, bool last, GridEventIndexEntry* entries, uint8_t maxEntries,
 		GridEventCatalog& catalog);
 
+	// Busca desde el bloque mas reciente; step avanza y entries recibe hasta 21 cabeceras entre from y to.
+	bool nextFastBlock(uint16_t newest, uint16_t& step, uint32_t from, uint32_t to, GridEventIndexEntry* entries, uint8_t& count);
+	// Fija el inicio del recorrido y devuelve los limites en catalog.
+	uint16_t startFastScan(GridEventCatalog& catalog) { return snapshotCatalog(catalog); }
+
 	// Busca una captura por ID recorriendo temporalmente las cabeceras NAND.
 	bool findEntry(uint32_t eventId, GridEventIndexEntry& entry);
 
@@ -117,7 +122,6 @@ private:
 		bool continuationsSubmitted = false;
 		bool erasePending = false;
 		bool failed = false;
-		bool startupWavePending = false;
 		bool waveLateLookup = false;
 		uint32_t eventId = 0;
 		uint32_t startedMs = 0;

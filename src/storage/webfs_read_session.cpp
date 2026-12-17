@@ -60,7 +60,9 @@ size_t WebFsReadSession::copyChunk(uint8_t* data, size_t maxLength, size_t offse
 	if (!copy || id != sessionId || !active) return 0;
 	if (!data || offset >= totalBytes) { cancel(id); return 0; }
 	if (currentBuffer == bufferCount) {
-		if (xQueueReceive(readyQueue, &currentBuffer, 0) != pdPASS) {
+		const auto ready = xQueueReceive(readyQueue, &currentBuffer, pdMS_TO_TICKS(20));
+		if (!active) return 0;
+		if (ready != pdPASS) {
 			if (!producerFailed) return RESPONSE_TRY_AGAIN;
 			cancel(id);
 			return 0;

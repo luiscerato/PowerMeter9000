@@ -117,7 +117,7 @@ async function loadGridEventsViewer() {
         if (!info.eventCount) { gridEventsViewer.events = []; renderGridEventsList(); return setGridEventsStatus("No hay eventos persistidos todavía."); }
         gridEventsViewer.events = []; let to = info.newestId;
         while (to >= info.oldestId) {
-            const from = Math.max(info.oldestId, to - 49);
+            const from = Math.max(info.oldestId, to - 7);
             const list = await readFastListJson("/grid-events/list?from=" + from + "&to=" + to, signal);
             gridEventsViewer.events.push(...(list.events || [])); renderGridEventsList();
             setGridEventsStatus("Cargando " + gridEventsViewer.events.length + " de " + info.eventCount + " eventos...");
@@ -328,23 +328,32 @@ function formatGridSnapshotValue(value, digits = 2) {
     return value == null ? "—" : value.toLocaleString("es-AR", {minimumFractionDigits: digits, maximumFractionDigits: digits});
 }
 
-// Presenta el contexto por magnitudes; snapshot es null si la pagina raiz no es valida.
-function renderGridSnapshot(snapshot) {
-    const target = $("#gridEventContext");
+// Muestra snapshot en target; kilo define la escala del informe y se omite en el visor.
+function renderGridSnapshot(snapshot, target = $("#gridEventContext"), kilo) {
     if (!snapshot) return target.text("Contexto no disponible: CRC de la página raíz inválido.");
+    const prefix = kilo ? "k" : "";
     const groups = [
         ["Voltajes y corrientes", [["Voltaje RMS (V)", "voltage"], ["Corriente RMS (A)", "current"]]],
-        ["Potencias", [["Activa (W)", "activePower", 0], ["Reactiva (var)", "reactivePower", 1], ["Aparente (VA)", "apparentPower", 2], ["Factor de potencia", "powerFactor"]]],
-        ["Energías", [["Activa (Wh)", "activeEnergy", 0], ["Reactiva (varh)", "reactiveEnergy", 1], ["Aparente (VAh)", "apparentEnergy", 2]]]
+        ["Potencias", [[`Activa (${prefix}W)`, "activePower", 0], [`Reactiva (${prefix}var)`, "reactivePower", 1], [`Aparente (${prefix}VA)`, "apparentPower", 2], ["Factor de potencia", "powerFactor"]]],
+        ["Energías", [[`Activa (${prefix}Wh)`, "activeEnergy", 0], [`Reactiva (${prefix}varh)`, "reactiveEnergy", 1], [`Aparente (${prefix}VAh)`, "apparentEnergy", 2]]]
     ];
     let html = '<p class="small text-muted mb-2">Últimos valores RMS disponibles al detectar el cambio inicial; no son muestras FAST ni una lectura simultánea de todos los registros.</p>';
     for (const [title, rows] of groups) {
         html += '<h6 class="mt-3 mb-1">' + title + '</h6><div class="table-responsive"><table class="table table-sm small mb-0"><thead><tr><th>Magnitud</th><th>R</th><th>S</th><th>T</th><th>N</th><th>Total</th></tr></thead><tbody>';
         for (const [label, key, total] of rows) {
             html += '<tr><th scope="row">' + label + '</th>';
-            for (let index = 0; index < 4; ++index) html += '<td class="text-nowrap">' + formatGridSnapshotValue(snapshot[key][index]) + '</td>';
-            const value = total == null ? null : snapshot[key.endsWith("Energy") ? "totalEnergy" : "totalPower"][total];
-            html += '<td class="text-nowrap">' + formatGridSnapshotValue(value) + '</td></tr>';
+            const energy = key.endsWith("Energy");
+            const scaled = kilo && total != null;
+            let digits = 2;
+            if (scaled) digits = 3;
+            else if (kilo === false && total != null) digits = energy ? 0 : 1;
+            const sum = total == null ? null : snapshot[energy ? "totalEnergy" : "totalPower"][total];
+            for (let index = 0; index <= 4; ++index) {
+                const value = index === 4 ? sum : snapshot[key][index];
+                const text = formatGridSnapshotValue(scaled && value != null ? value / 1000 : value, digits);
+                html += '<td class="text-nowrap">' + text + '</td>';
+            }
+            html += '</tr>';
         }
         html += '</tbody></table></div>';
     }
@@ -722,8 +731,7 @@ function gridPointName(type) { return ({1: "Dip", 2: "Swell", 3: "Sobrecorriente
 function gridRecordSubject(subject, type) { return type >= 3 && (subject === 3 || subject === "N") ? "Neutro" : gridSubjectName(subject); }
 
 // Muestra los ajustes guardados y sus limites de precision; settings es null cuando falla el CRC.
-function renderGridSettings(settings) {
-    const target = $("#gridEventSettings");
+function renderGridSettings(settings, target = $("#gridEventSettings")) {
     if (!settings) return target.text("Configuración no disponible: página raíz inválida.");
     const values = items => items.map(value => formatGridSnapshotValue(Number.isFinite(value) ? value : null, 1)).join(" / ");
     const rows = [["DIP / bajo voltaje R/S/T", values(settings.low) + " V"], ["Swell / alto voltaje R/S/T", values(settings.high) + " V"],
@@ -746,6 +754,7 @@ function gridSubjectName(subject) { return ({0: "Fase R", 1: "Fase S", 2: "Fase 
 
 // Convierte el estado compactado en una etiqueta visible; state corresponde a fase o red.
 function gridStateName(state, subject) {
+    if (subject === 3 && (state === 3 || state === "H")) return "Anomalía de neutro";
     if (typeof state === "string") return ({N: "Normal", L: "Bajo voltaje", H: "Alto voltaje", X: "Sin tensión", A: "Anormal", O: "Corte", C: "Alta corriente"})[state] || "Desconocido";
     return subject === 4 ? ({0: "Desconocido", 1: "Normal", 2: "Anormal", 3: "Corte"})[state] || "Desconocido" : ({0: "Desconocido", 1: "Normal", 2: "Bajo voltaje", 3: "Alto voltaje", 4: "Sin tensión", 5: "Alta corriente"})[state] || "Desconocido";
 }
@@ -784,19 +793,19 @@ async function createGridEventTest() {
     catch (_) { setGridEventsStatus("No se pudo solicitar la captura de prueba.", true); }
 }
 
-const gridCaptureTypeNames = {outage: 'Corte', low: 'Baja V', high: 'Alta V / N', dip: 'DIP', swell: 'Swell',
-    pulse: 'Pico I', current: 'Alta I', abnormal: 'Red anormal', boot: 'Reinicio', normal: 'Normalidad'};
+const gridCaptureTypeNames = {outage: 'Corte', low: 'Baja V', high: 'Alta V', neutral: 'Anomalía de neutro', dip: 'DIP', swell: 'Swell',
+    pulse: 'Pico I', current: 'Alta I', abnormal: 'Red anormal', normal: 'Normalidad'};
 const gridCaptureFilters = {types: new Set(Object.keys(gridCaptureTypeNames)), phases: new Set([0, 1, 2, 3, 4]),
     records: new Map(), unit: 'custom', run: 0, controller: null};
 
 // Clasifica record sin perder los retornos; startup identifica observaciones del arranque.
 function gridCaptureRecordTypes(record, startup) {
     const state = record.states, types = [];
-    if (startup && state.previous === 0 && !state.isPoint) types.push('boot');
+    if (startup) return types;
     if (state.isPoint) types.push(({1:'dip', 2:'swell', 3:'pulse'})[state.pointType]);
     else if (state.isCurrent) types.push(state.current === 5 || state.previous === 5 ? 'current' : 'normal');
     else {
-        const names = state.subject === 4 ? {1:'normal', 2:'abnormal', 3:'outage'} : {1:'normal', 2:'low', 3:'high', 4:'outage'};
+        const names = state.subject === 4 ? {1:'normal', 2:'abnormal', 3:'outage'} : {1:'normal', 2:'low', 3:state.subject===3?'neutral':'high', 4:'outage'};
         const abnormal = [state.previous, state.current].filter(value => value > 1);
         types.push(...(abnormal.length ? abnormal.map(value => names[value]) : ['normal']));
     }
@@ -805,6 +814,7 @@ function gridCaptureRecordTypes(record, startup) {
 
 // Evalua tipo y fase sobre el mismo registro; capture conserva fecha, arranque y transiciones resumidas.
 function gridCaptureMatches(capture, types, phases, from, to) {
+    if (capture.startup) return false;
     return capture.records.some(record => {
         const at = capture.timestamp + record.offsetMs;
         return at >= from && at <= to && phases.has(record.states.subject) &&
@@ -814,6 +824,7 @@ function gridCaptureMatches(capture, types, phases, from, to) {
 
 // Comprueba solo el disparador del indice; entry es la cabecera y from/to delimitan el periodo.
 function gridCaptureIndexMatches(entry, from, to) {
+    if (entry.b) return false;
     const subject = ['R','S','T','N','G'].indexOf(entry.y);
     if (subject < 0 || !Number.isFinite(entry.t) || entry.t < from || entry.t > to) return false;
     const names = subject === 4 ? {'?':0,N:1,A:2,O:3} : {'?':0,N:1,L:2,H:3,X:4,C:5};
@@ -836,6 +847,7 @@ function gridCaptureVisibleEvents() {
     try { range = gridCaptureRange(); } catch (_) { return []; }
     const all = gridCaptureFilters.types.size === Object.keys(gridCaptureTypeNames).length && gridCaptureFilters.phases.size === 5;
     return gridEventsViewer.events.filter(event => {
+        if (event.b) return false;
         const saved = gridCaptureFilters.records.get(event.i);
         if (saved && saved.timestamp === event.t) return gridCaptureMatches(saved, gridCaptureFilters.types, gridCaptureFilters.phases, range.from, range.to);
         return all && event.t >= range.from && event.t <= range.to || gridCaptureIndexMatches(event, range.from, range.to);
@@ -924,6 +936,8 @@ function initGridCaptureFilters() {
     for (const [group, labels, selected] of [['Types',gridCaptureTypeNames,gridCaptureFilters.types], ['Phases',{'4':'Red','0':'R','1':'S','2':'T','3':'N'},gridCaptureFilters.phases]]) {
         for (const [key,label] of [['all','Todas'], ...Object.entries(labels)])
             $('<button type="button" class="btn btn-outline-secondary">').text(label).attr({'data-capture-key':key, 'aria-pressed':'true'})
+                .attr("data-line-phase",group==="Phases" && key!=="all" ? "RSTN"[key] || "grid" : null)
+                .css("--filter-ink",group==="Types" && key!=="all" ? eventHistoryColors[key] : "var(--entry,#157970)")
                 .appendTo('#gridCapture' + group).on('click', () => {
                     const value = group === 'Phases' ? Number(key) : key;
                     if (key === 'all') {
@@ -982,12 +996,17 @@ if (typeof module !== 'undefined') module.exports = {gridCaptureRecordTypes, gri
 async function fetchFastList(path, signal) {
     for (;;) {
         signal?.throwIfAborted();
+        const startedAt = performance.now();
         const response = await (typeof fetchDeviceData === "function" ? fetchDeviceData : fetch)(board.IP + path, {cache: "no-store", signal});
+        if (typeof traceEventHistory === "function") traceEventHistory(signal, "HTTP de índice FAST", {path, status: response.status,
+            waitMs: Math.round(performance.now() - startedAt), contentLength: response.headers.get("Content-Length")});
         if (response.status !== 202) return response;
         await response.text();
+        const waitMs = path.startsWith("/grid-events/timeline?") ? 40 : 250;
+        if (typeof traceEventHistory === "function") traceEventHistory(signal, "Medidor ocupado; pausa antes de repetir índice FAST", {path, waitMs});
         await new Promise((resolve, reject) => {
             const cancel = () => { clearTimeout(timer); reject(signal.reason || new DOMException("Cancelado", "AbortError")); };
-            const timer = setTimeout(() => { signal?.removeEventListener("abort", cancel); resolve(); }, 250);
+            const timer = setTimeout(() => { signal?.removeEventListener("abort", cancel); resolve(); }, waitMs);
             signal?.addEventListener("abort", cancel, {once: true});
         });
     }

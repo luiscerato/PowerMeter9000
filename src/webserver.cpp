@@ -38,6 +38,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <string.h>
 
 
 // Create AsyncWebServer object on port 80
@@ -260,13 +261,50 @@ static HistoryReadSession* findHistoryReadSession()
 	return nullptr;
 }
 
-// Convierte una cabecera Grid al resumen compacto usado por el visor web.
-static void appendGridEventJson(String& json, const GridEventIndexEntry& entry)
+static constexpr uint8_t fastListMaxEntries = 8;
+
+static constexpr size_t fastListJsonCapacity = 1280;
+
+struct fastListJsonWriter {
+	char* data;
+	size_t capacity;
+	size_t length = 0;
+	bool valid = true;
+
+	// Agrega texto sin exceder capacity; text es la cadena terminada en cero.
+	void append(const char* text)
+	{
+		const size_t size = strlen(text);
+		if (!valid || size >= capacity - length) { valid = false; return; }
+		memcpy(data + length, text, size);
+		length += size;
+		data[length] = '\0';
+	}
+
+	// Agrega un entero sin signo; value es el numero que se serializa.
+	void append(uint64_t value)
+	{
+		char number[21];
+		snprintf(number, sizeof(number), "%llu", static_cast<unsigned long long>(value));
+		append(number);
+	}
+
+	// Agrega bytes sin interpretarlos; data y size describen el bloque binario.
+	void appendRaw(const void* data, size_t size)
+	{
+		if (!valid || size > capacity - length) { valid = false; return; }
+		memcpy(this->data + length, data, size);
+		length += size;
+	}
+};
+
+// Convierte una cabecera Grid al resumen compacto usado por el visor web; writer recibe el JSON y entry la cabecera.
+static void appendGridEventJson(fastListJsonWriter& writer, const GridEventIndexEntry& entry)
 {
 	const GridEventFormat::ListHeader& header = entry.header;
-	const double changedAt = double(header.unixSeconds) * 1000.0 + header.fraction100Us / 10.0;
-	const uint64_t previousAt = changedAt >= uint64_t(header.previousStateDuration10Ms) * 10ULL ?
-		changedAt - uint64_t(header.previousStateDuration10Ms) * 10ULL : 0;
+	const uint64_t changedAtTenthMs = uint64_t(header.unixSeconds) * 10000ULL + header.fraction100Us;
+	const uint64_t previousAt = changedAtTenthMs >= uint64_t(header.previousStateDuration10Ms) * 100ULL ?
+		(changedAtTenthMs - uint64_t(header.previousStateDuration10Ms) * 100ULL) / 10ULL : 0;
 	const uint8_t subject = header.subjectAndStates & 0x07U;
 	const uint8_t previous = header.subjectAndStates >> 3 & 0x07U;
 	const uint8_t current = header.subjectAndStates >> 6 & 0x07U;
@@ -275,32 +313,35 @@ static void appendGridEventJson(String& json, const GridEventIndexEntry& entry)
 	const char* phaseStates[] = { "?", "N", "L", "H", "X", "C", "?", "?" };
 	const char* gridStates[] = { "?", "N", "A", "O", "?", "?", "?", "?" };
 	const char* const* states = subject == uint8_t(GridEventFormat::Subject::grid) ? gridStates : phaseStates;
-	json += "{\"i\":";
-	json += header.eventId;
-	json += ",\"y\":\"";
-	json += subject < 5 ? subjects[subject] : "?";
-	json += "\",\"p\":\"";
-	json += states[previous];
-	json += "\",\"a\":";
-	managerAppendUint64(json, previousAt);
-	json += ",\"s\":\"";
-	json += states[current];
-	json += "\",\"t\":";
-	json += String(changedAt, 1);
-	json += ",\"v\":[";
-	json += header.previousVoltage;
-	json += ',';
-	json += header.currentVoltage;
-	json += ']';
-	if (!point && (header.subjectAndStates & 0x0400U)) json += ",\"c\":true";
+	writer.append("{\"i\":");
+	writer.append(header.eventId);
+	writer.append(",\"y\":\"");
+	writer.append(subject < 5 ? subjects[subject] : "?");
+	writer.append("\",\"p\":\"");
+	writer.append(states[previous]);
+	writer.append("\",\"a\":");
+	writer.append(previousAt);
+	writer.append(",\"s\":\"");
+	writer.append(states[current]);
+	writer.append("\",\"t\":");
+	writer.append(changedAtTenthMs / 10ULL);
+	writer.append(".");
+	writer.append(changedAtTenthMs % 10ULL);
+	writer.append(",\"v\":[");
+	writer.append(header.previousVoltage);
+	writer.append(",");
+	writer.append(header.currentVoltage);
+	writer.append("]");
+	if (!point && (header.subjectAndStates & 0x0400U)) writer.append(",\"c\":true");
+	if (header.timeStatus & (GridEventFormat::startupPowerOn | GridEventFormat::startupBrownout | GridEventFormat::startupRecovered)) writer.append(",\"b\":1");
 	if (point) {
-		json += ",\"k\":";
-		json += (header.subjectAndStates >> 10) & 31U;
-		json += ",\"l\":";
-		json += (header.subjectAndStates & 0x8000U) ? "true" : "false";
+		writer.append(",\"k\":");
+		writer.append((header.subjectAndStates >> 10) & 31U);
+		writer.append(",\"l\":");
+		writer.append((header.subjectAndStates & 0x8000U) ? "true" : "false");
 	}
-	if (header.timeStatus & GridEventFormat::timestampEstimated) json += ",\"e\":1";
-	json += '}';
+	if (header.timeStatus & GridEventFormat::timestampEstimated) writer.append(",\"e\":1");
+	writer.append("}");
 }
 
 struct FastListQuery {
@@ -309,14 +350,52 @@ struct FastListQuery {
 	bool last;
 };
 
-using FastListBuilder = bool (*)(const FastListQuery&, String&);
+// Sin rango envia el indice; from/to seleccionan las capturas completas por ID.
+static void streamGridEvents(AsyncWebServerRequest* request)
+{
+	dataReadGuard channel(request);
+	if (!channel) return;
+	uint32_t from = 0, to = 0;
+	uint32_t headers = 68, waitMs = 100;
+	if (request->hasParam("headers")) {
+		if (request->params() != 2 || !getUint32Parameter(request, "headers", headers) ||
+			!getUint32Parameter(request, "waitMs", waitMs) ||
+			(headers != 32 && headers != 48 && headers != 68) || (waitMs != 25 && waitMs != 50 && waitMs != 100)) {
+			request->send(400); return;
+		}
+	} else if (request->params() && (request->params() != 2 || !getUint32Parameter(request, "from", from) ||
+		!getUint32Parameter(request, "to", to) || !from || from > to)) {
+		request->send(400); return;
+	}
+	auto& partition = storageManager.partition(StoragePartitionId::gridEvents);
+	if (!storageManager.isReady() || partition.isFormatting() || !memoryHasRoom(4096, 24 * 1024) ||
+		!nandReadSession.begin(partition, 0, 0, 0, nullptr, &storageManager.gridEvents(), from, to, headers, waitMs)) {
+		request->send(503, "application/json", "{\"reason\":\"grid_stream_busy\"}"); return;
+	}
+	const auto id = nandReadSession.getId();
+	const auto fill = [id](uint8_t* dest, size_t length, size_t offset) {
+		return nandReadSession.copyChunk(dest, length, offset, id);
+	};
+	auto* response = from ? request->beginChunkedResponse("application/octet-stream", fill) :
+		request->beginResponse("application/octet-stream", nandReadSession.contentLength(), fill);
+	if (!response) { nandReadSession.cancel(id); request->send(503); return; }
+	retainDataRead();
+	request->onDisconnect([id]() { nandReadSession.cancel(id); releaseDataRead(); });
+	response->addHeader("Cache-Control", "no-store");
+	addCaptureCacheIdentity(response, false);
+	request->send(response);
+}
+
+using fastListBuilder = bool (*)(const FastListQuery&, fastListJsonWriter&);
 static struct {
 	std::atomic<bool> running{false};
 	FastListQuery query{};
-	FastListBuilder build = nullptr;
-	String result;
+	fastListBuilder build = nullptr;
+	char result[fastListJsonCapacity] = {};
+	size_t resultLength = 0;
 	uint32_t completedMs = 0;
 	uint64_t epoch = 0;
+	const char* contentType = "application/json";
 	bool ok = false;
 } fastListJob;
 
@@ -324,15 +403,21 @@ static struct {
 static void runFastListJob(void* parameter)
 {
 	(void)parameter;
-	fastListJob.ok = fastListJob.build(fastListJob.query, fastListJob.result);
+	fastListJsonWriter writer;
+	writer.data = fastListJob.result;
+	writer.capacity = sizeof(fastListJob.result);
+	fastListJob.resultLength = 0;
+	fastListJob.ok = fastListJob.build(fastListJob.query, writer);
+	fastListJob.resultLength = writer.length;
 	fastListJob.completedMs = millis();
 	fastListJob.running.store(false, std::memory_order_release);
 	releaseDataRead();
 	vTaskDelete(nullptr);
 }
 
-// Sirve o encola una consulta FAST; request no se conserva, query y build identifican el trabajo.
-static void serveFastList(AsyncWebServerRequest* request, FastListQuery query, FastListBuilder build)
+// Sirve o encola una consulta en el worker compartido; request, query, build y contentType describen respuesta.
+static void serveFastList(AsyncWebServerRequest* request, FastListQuery query, fastListBuilder build,
+	const char* contentType = "application/json")
 {
 	if (!fastListJob.running.load(std::memory_order_acquire)) {
 		dataReadGuard channel(request);
@@ -348,9 +433,19 @@ static void serveFastList(AsyncWebServerRequest* request, FastListQuery query, F
 		if (fastListJob.build == build && fastListJob.epoch == epoch && age < 2000 &&
 			previous.from == query.from && previous.to == query.to &&
 			previous.limit == query.limit && previous.last == query.last) {
-			auto* response = request->beginResponse(fastListJob.ok ? 200 : 503, "application/json",
-				fastListJob.ok ? fastListJob.result : String("{\"reason\":\"fast_list_failed\"}"));
-			fastListJob.result = String();
+			if (!fastListJob.ok) {
+				fastListJob.build = nullptr;
+				request->send(503, "application/json", "{\"reason\":\"fast_list_failed\"}");
+				return;
+			}
+			const size_t resultLength = fastListJob.resultLength;
+			auto* response = request->beginResponse(fastListJob.contentType, resultLength,
+				[resultLength](uint8_t* buffer, size_t maxLength, size_t offset) -> size_t {
+					if (offset >= resultLength) return 0;
+					const size_t count = min(maxLength, resultLength - offset);
+					memcpy(buffer, fastListJob.result + offset, count);
+					return count;
+				});
 			fastListJob.build = nullptr;
 			response->addHeader("Cache-Control", "no-store");
 			retainDataRead();
@@ -359,14 +454,15 @@ static void serveFastList(AsyncWebServerRequest* request, FastListQuery query, F
 			return;
 		}
 		if (!fastListJob.build || age >= 600 || fastListJob.epoch != epoch) {
-			fastListJob.result = String();
-			if (!memoryHasRoom(5120, 24 * 1024)) {
+			fastListJob.resultLength = 0;
+			if (!memoryHasRoom(1536, 24 * 1024)) {
 				request->send(503, "application/json", "{\"reason\":\"insufficient_memory\"}");
 				return;
 			}
 			fastListJob.query = query;
 			fastListJob.build = build;
 			fastListJob.epoch = epoch;
+			fastListJob.contentType = contentType;
 			fastListJob.running.store(true, std::memory_order_relaxed);
 			retainDataRead();
 			if (xTaskCreate(runFastListJob, "fastList", 5120, nullptr, 1, nullptr) != pdPASS) {
@@ -2634,28 +2730,36 @@ void Init_WebServer()
 		if (hasLast && !last) last = 64;
 		if (hasLast) { fromId = 0; toId = 0; }
 		else if (fromId > toId) { request->send(200, "application/json", "{\"schemaVersion\":1,\"events\":[]}"); return; }
-		const uint8_t limit = hasLast ? uint8_t(min<uint32_t>(last, 64)) : uint8_t(min<uint32_t>(toId - fromId, 63) + 1);
-		serveFastList(request, {fromId, toId, limit, hasLast}, [](const FastListQuery& query, String& json) {
-		GridEventIndexEntry* entries = new (std::nothrow) GridEventIndexEntry[query.limit];
-		if (!entries) return false;
+			const uint8_t limit = hasLast ? uint8_t(min<uint32_t>(last, fastListMaxEntries)) :
+			uint8_t(min<uint32_t>(toId - fromId, fastListMaxEntries - 1) + 1);
+		serveFastList(request, {fromId, toId, limit, hasLast}, [](const FastListQuery& query, fastListJsonWriter& json) {
+		GridEventIndexEntry entries[fastListMaxEntries];
 		GridEventCatalog catalog;
 		const uint8_t count = storageManager.gridEvents().getEntries(query.from, query.to, query.last, entries, query.limit, catalog);
-		json = "{\"schemaVersion\":1,\"eventCount\":";
-		json += catalog.eventCount;
-		json += ",\"oldestId\":";
-		json += catalog.oldestId;
-		json += ",\"newestId\":";
-		json += catalog.newestId;
-		json += ",\"events\":[";
+		json.append("{\"schemaVersion\":1,\"eventCount\":");
+		json.append(catalog.eventCount);
+		json.append(",\"oldestId\":");
+		json.append(catalog.oldestId);
+		json.append(",\"newestId\":");
+		json.append(catalog.newestId);
+		json.append(",\"events\":[");
 		for (uint8_t index = 0; index < count; ++index) {
-			if (index) json += ',';
+			if (index) json.append(",");
 			appendGridEventJson(json, entries[index]);
 		}
-		json += "]}";
-		delete[] entries;
-		return true;
+		json.append("]}");
+		return json.valid;
 		});
 		});
+
+	server.on("/grid-events/index-timing", HTTP_GET, [](AsyncWebServerRequest* request) {
+		char json[112];
+		snprintf(json, sizeof(json), "{\"maxPrepareUs\":%u,\"httpWaitUs\":%u,\"retries\":%u}",
+			unsigned(nandReadSession.maxPrepareUs.load()), unsigned(nandReadSession.httpWaitUs.load()),
+			unsigned(nandReadSession.retries.load()));
+		request->send(200, "application/json", json);
+	});
+	server.on("/grid-events/stream", HTTP_GET, streamGridEvents);
 
 
 	server.on("/grid-events/test", HTTP_POST, [](AsyncWebServerRequest* request) {

@@ -74,6 +74,7 @@ async function run() {
         await page.addScriptTag({path: path.join(root, 'data/app_appearance.js')});
         await page.addScriptTag({path: path.join(root, 'data/history_cache.js')});
         await page.addScriptTag({path: path.join(root, 'data/index.js')});
+        await page.addScriptTag({path: path.join(root, 'data/event_history.js')});
         await page.addScriptTag({path: path.join(root, 'data/network_settings.js')});
         const html = fs.readFileSync(path.join(root, 'data/index.html'), 'utf8');
         await page.evaluate(html => {

@@ -67,9 +67,10 @@ async function run() {
                 const matching=gridCaptureIndexMatches({y:'R',p:'?',s:'?',k:1,t:1000},0,2000);
                 const wrongPhase=gridCaptureIndexMatches({y:'S',p:'?',s:'?',k:1,t:1000},0,2000);
                 const wrongType=gridCaptureIndexMatches({y:'R',p:'?',s:'?',k:3,t:1000},0,2000);
+                const reboot=gridCaptureIndexMatches({y:'G',p:'?',s:'N',t:1000,b:1},0,2000);
                 gridCaptureFilters.types=types; gridCaptureFilters.phases=phases;
-                return {matching,wrongPhase,wrongType};
-            }),{matching:true,wrongPhase:false,wrongType:false});
+                return {matching,wrongPhase,wrongType,reboot};
+            }),{matching:true,wrongPhase:false,wrongType:false,reboot:false});
             assert.equal(await page.locator('#gridEventsList button').count(),2);
             assert.equal(await page.locator('#gridCapturePreset option[value="all"]').textContent(),'Todo');
             await page.selectOption('#gridCapturePreset','today');

@@ -31,7 +31,7 @@ function createNetworkSettingsHtml() {
         '<div class="settingsGroup"><h3>Rescate UDP local</h3>'+networkSettingsField('udp-key','Clave de reinicio','password')+
         '<p class="small text-muted mb-0">Clave de 16 a 64 caracteres. Se usa solo para autorizar reinicios UDP; nunca se transmite. No funciona a través del túnel Cloudflare.</p></div>'+
         '<div class="settingsGroup" id="networkMqttRecoveryGroup" hidden><h3>Recuperación MQTT</h3>'+
-        '<label class="form-check mb-1"><input id="networkMqttRecovery" type="checkbox" class="form-check-input">Reiniciar tras una hora sin MQTT</label>'+
+        '<label class="form-check mb-1"><input id="networkMqttRecovery" type="checkbox" class="form-check-input">Reiniciar tras 10 minutos sin MQTT</label>'+
         '<p class="small text-muted mb-1">Solo con Wi-Fi conectado. Un reinicio por caída, sin evento FAST de arranque. Si apagás el broker habitualmente, dejalo desactivado.</p>'+
         '<div id="networkMqttRecoveryStatus" class="small" role="status"></div></div></div></fieldset>'+
         '<button id="networkRestart" type="button" class="btn btn-sm btn-outline-warning mt-2" hidden>Reiniciar para aplicar</button></form>';

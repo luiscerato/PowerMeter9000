@@ -2,6 +2,73 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {buildEventHistory, filterEventHistoryIntervals, hatchEventHistoryInterval, eventHistoryColor} = require('../data/event_history.js');
 const base = Date.UTC(2026, 9, 21);
+const {chronologyGroups, chronologyOffset, chronologyRange} = require('../data/event_chronology.js');
+test('Red conserva las tres fases en ambos extremos sin incorporar el siguiente corte',()=>{
+    const intervals = [];
+    for (const [start,previous,state] of [[0,3,1],[100000,1,3],[102021,3,1],[110000,1,3]]) {
+        for (const [subject,offset] of [[0,-20],[1,-5],[4,0],[2,9]]) {
+            intervals.push({subject,start:start+offset,previous,state,lane:subject+':V',startKnown:true});
+        }
+    }
+    const network = {subject:4,lane:'4:V',start:0,end:100000,endKnown:true};
+    const describe = r=>r.previous+'>'+r.state;
+    const normal = chronologyRange(network,intervals,describe);
+    const outage = chronologyRange({...network,start:100000,end:102021},intervals,describe);
+    assert.deepEqual(normal.map(r=>r.subject),[0,1,4,2,0,1,4,2]);
+    assert.deepEqual(outage.map(r=>r.start),[99980,99995,100000,100009,102001,102016,102021,102030]);
+    assert.deepEqual(chronologyRange({...network,subject:0,lane:'0:V',start:-20,end:99980},intervals,describe).map(r=>r.subject),[0,0]);
+});
+test('la matriz separa cambios distintos, fases repetidas y marcas al minuto desde la primera',()=>{
+    const items = [[0,0,4],[1,10,4],[2,15,2],[3,18,4],[3,19,4],[0,60018,4],[1,60019,4]]
+        .map(([subject,start,state])=>({subject,start,state,previous:1,startKnown:true}));
+    const rows = chronologyGroups(items.reverse(),item=>item.state);
+    assert.deepEqual(rows.map(r=>r.start),[0,15,18,19,60019]);
+    assert.equal(rows[3].cells[0].start,60018);
+    assert.deepEqual(Object.keys(rows[0].cells),['0','1']);
+});
+test('el desfase cambia de unidad a los diez segundos, al minuto y a la hora',()=>{
+    assert.deepEqual([0,125,9999,10000,15125,60000,3600000,3661125].map(ms=>chronologyOffset(ms)),
+        ['0 ms','+125 ms','+9999 ms','+10,00 s','+15,13 s','+1 min','+1 h','+1 h 1 min 1,1 s']);
+    assert.equal(chronologyOffset(80,false),'80 ms');
+});
+const {historyIncident, incidentDuration,normalBoundaryItem} = require('../data/event_history_preview.js');
+test('aislar una baja conserva DIP, swell y pico de la fase sin extender el intervalo',()=>{
+    const {selectedStateScope} = require('../data/event_history_preview.js');
+    const selected = {subject:0,start:100,end:300,state:2,ids:[1,2]};
+    const points = [1,2,3].map(point=>({subject:0,point,start:100+point,ids:[point+2]}));
+    const scoped = selectedStateScope(selected,[...points,{subject:1,point:1,start:200,ids:[6]},
+        {subject:0,current:true,start:300,ids:[7]}]);
+    assert.deepEqual(scoped.ids,[1,2,3,4,5]);
+    assert.equal(scoped.end,300);
+    assert.deepEqual(selected.ids,[1,2]);
+});
+test('un tramo normal conserva sus dos extremos o solo el retorno si queda abierto',()=>{
+    const captures = [1,2,3,4].map(id=>({id,timestamp:1000*id,records:[{offsetMs:0,states:{subject:4,previous:id%2?3:1,current:id%2?1:3}}]}));
+    const item = {subject:4,state:1,ids:[1,2,3,4],start:1000,end:2000,endKnown:true};
+    assert.deepEqual(normalBoundaryItem(item,captures).ids,[1,2]);
+    assert.deepEqual(normalBoundaryItem({...item,start:3000,end:4000,endKnown:false},captures).ids,[3]);
+});
+
+test('incidente de red conserva retornos breves y no suma duraciones de fases en paralelo', () => {
+    const rows = [[2,0,18000],[3,18000,18900],[1,18900,18905],[2,18905,19000],[1,19000,19060],[3,19060,19100]]
+        .map(([state,a,b],key)=>({key,state,subject:4,lane:'4:V',start:a*1000,end:b*1000,startKnown:true,endKnown:true,ids:[key]}));
+    const phase = {...rows[1],lane:'0:V',subject:0,state:4,key:10,ids:[10]};
+    rows.push(phase);
+    for (const selected of rows.slice(0,4)) {
+        const result = historyIncident(selected,rows);
+        assert.deepEqual(result.parts.map(p=>p.state),[2,3,1,2]);
+        assert.equal(result.endKnown,true);
+        assert.equal(incidentDuration(result.end-result.start),'05:16:40');
+        assert.equal(result.rows.length,5);
+        assert.deepEqual(result.ids,[0,1,2,3,10]);
+    }
+    assert.equal(historyIncident(rows[4],rows),null);
+    assert.deepEqual(historyIncident(phase,rows).ids,[10]);
+    rows[1].continuityLost = true;
+    assert.equal(historyIncident(rows[3],rows).parts.length,1);
+    rows[4].end -= 1;
+    assert.equal(historyIncident(rows[3],rows).pendingReturn,true);
+});
 
 test('selecciona tipos independientes sin confundir cortes de red, corriente y normalidad', () => {
     const source = [{subject: 0, point: 0, state: 1}, {subject: 0, point: 0, state: 2},
@@ -10,7 +77,8 @@ test('selecciona tipos independientes sin confundir cortes de red, corriente y n
         {subject: 0, point: 1}, {subject: 1, point: 2}, {subject: 0, point: 3}];
     assert.deepEqual(filterEventHistoryIntervals(source, 'all', 'all', new Set(['dip', 'pulse'])), [source[6], source[8]]);
     assert.deepEqual(filterEventHistoryIntervals(source, 'all', 'all', new Set(['outage'])), [source[0], source[2], source[3]]);
-    assert.deepEqual(filterEventHistoryIntervals(source, 'all', 'all', new Set(['high', 'current'])), [source[0], source[4], source[5]]);
+    assert.deepEqual(filterEventHistoryIntervals(source, 'all', 'all', new Set(['high', 'current'])), [source[0], source[4]]);
+    assert.deepEqual(filterEventHistoryIntervals(source, 'all', 'all', new Set(['neutral'])), [source[0], source[5]]);
     assert.deepEqual(filterEventHistoryIntervals(source, 'all', '1:V', new Set(['swell'])), [source[7]]);
     assert.deepEqual(filterEventHistoryIntervals(source, 'all', 'all', new Set()), []);
 });
@@ -176,7 +244,7 @@ test('une la normalidad de fase observada en registros secundarios de varios rei
     assert.equal(phases.length, 1);
     const normal = phases.find(item => item.state === 1);
     assert.equal(normal.start, base + 1000); assert.equal(normal.end, base + 60000);
-    assert.deepEqual(normal.ids, [3, 2, 1]); assert.equal(normal.uncertain, false);
+    assert.deepEqual(normal.ids, [1]); assert.equal(normal.uncertain, false);
 });
 
 test('cinco arranques sin tension son un solo corte hasta el retorno, no cinco cortes', () => {
@@ -189,7 +257,7 @@ test('cinco arranques sin tension son un solo corte hasta el retorno, no cinco c
     const outages = result.intervals.filter(item => item.subject === 4 && item.state === 3);
     assert.equal(outages.length, 1);
     assert.equal(outages[0].end - outages[0].start, end);
-    assert.equal(outages[0].ids.length, 7);
+    assert.equal(outages[0].ids.length, 2);
     const stats = buildEventStatistics(result.intervals, base, base + end + hour, 'hour');
     assert.equal(stats.summary[0].values.outage.durationMs, end);
     assert.equal(stats.summary[0].values.outage.starts, 1);

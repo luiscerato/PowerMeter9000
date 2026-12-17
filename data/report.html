@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Informes · Power Meter</title>
+<script src="report_store.js" defer></script>
+<script src="report_library.js" defer></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f8f8;color:#182d3a;font:15px system-ui,sans-serif}
+nav,main{max-width:1100px;margin:auto;padding:16px}
+nav,.row,.actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+nav{border-bottom:2px solid #197978}
+nav b{margin-right:auto;color:#135e65;letter-spacing:1px}
+a{color:#12696b;text-decoration:none}a:hover{text-decoration:underline}
+button,nav a,select{font:inherit;background:white;border:1px solid #b4cbcc;border-radius:5px;color:#135e65;padding:8px 12px;cursor:pointer}
+button:hover{background:#e4f1f0}
+button.danger,#status{color:#a52c28}
+#status:not(:empty){padding:12px}
+h1{margin:0;font-size:24px}
+.row{border-bottom:1px solid #cfdfdf;padding:16px 0;gap:12px}
+.info{flex:1 1 340px;display:grid;gap:5px}
+.info a{font-weight:650;font-size:17px}
+small,#total{color:#49636b;line-height:1.5}
+[hidden]{display:none!important}
+.embedded nav b,.embedded h1{display:none}
+.embedded:not(.preview){background:white}
+.embedded:not(.preview) nav{float:right;border:0;padding:8px}
+.embedded main{max-width:none;padding:8px}
+.embedded #list{clear:both}
+@media screen{
+    .preview nav{position:sticky;top:0;left:0;background:white;z-index:1;padding:7px;justify-content:center}
+    .preview article{zoom:var(--scale,1);margin:10px auto}
+}
+@media(max-width:620px){
+    .preview nav b{display:none}
+    .preview nav{gap:4px;font-size:12px}
+    .preview nav :is(a,button,select){padding:7px 4px;min-width:0}
+}
+</style>
+</head>
+<body>
+<nav><b>POWER METER</b><a href="report.html" hidden>Informes</a>
+<select id="zoom" aria-label="Zoom del informe" hidden>
+<option value="fit">Página completa</option><option value="width">Ancho de página</option>
+<option value="1">100 %</option><option value="1.5">150 %</option><option value="2">200 %</option>
+</select>
+<button id="importReport">Importar</button><input id="file" type="file" hidden accept=".pmreport"></nav>
+<div id="status" role="status"></div>
+<main><h1>Informes</h1><p id="total"></p><div id="list"></div></main>
+</body>
+</html>

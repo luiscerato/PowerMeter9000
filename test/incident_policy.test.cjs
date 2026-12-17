@@ -182,7 +182,7 @@ constexpr bool startupBackfill() {
 }
 static_assert(startupBackfill(),"Arranque conserva su fecha y recupera hasta la muestra actual");
 
-constexpr bool startupWaitsForWave() {
+constexpr bool startupSkipsWave() {
     Store store;
     phaseState normal; normal.state = phaseCondition::normal;
     const phaseState* phases[] = {&normal, &normal, &normal};
@@ -191,12 +191,11 @@ constexpr bool startupWaitsForWave() {
     store.nowMs = 1100;
     store.startStartupCapture(phases, gridCondition::normal, volts, meter, settings, 600);
     store.poll();
-    if (!store.capture.rootWritten || store.waveCount || !store.capture.startupWavePending) return false;
+    if (!store.capture.rootWritten || store.waveCount) return false;
     store.nowMs = 1830; store.waveEnabled = true; store.poll(); store.poll();
-    return store.capture.rootStartedUs == 600000 && store.waveCount == 1 && store.lastWaveUs == 1830000 &&
-        store.capture.waveCrossingCount == 1 && store.capture.waveCrossings[0] == 1830000;
+    return store.capture.rootStartedUs == 600000 && store.waveCount == 0 && store.capture.waveCrossingCount == 0;
 }
-static_assert(startupWaitsForWave(), "FAST escribe antes de Wave y vincula la onda una vez disponible");
+static_assert(startupSkipsWave(), "El reinicio conserva FAST sin solicitar una oscilografia");
 
 constexpr bool confirmedStateWaveFallback() {
     Store store; store.waveEnabled = true; store.nowMs = 1250;

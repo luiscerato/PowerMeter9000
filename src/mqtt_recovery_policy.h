@@ -18,6 +18,6 @@ struct mqttRecoveryPolicy {
 		}
 		const uint32_t elapsed = now - since;
 		if (connected && elapsed >= 60000U) attempted = 0;
-		return !connected && !attempted && elapsed >= 3600000U;
+		return !connected && !attempted && elapsed >= 600000U;
 	}
 };

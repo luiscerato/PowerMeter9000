@@ -13,10 +13,8 @@ test('filtra una fase secundaria y exige tipo y fase en el mismo registro', () =
     assert.equal(gridCaptureMatches(event,new Set(['dip']),new Set([1]),0,2000),false);
 });
 
-test('incluye retornos, reinicios y limites horarios sin confundir corriente y voltaje', () => {
+test('oculta reinicios y conserva filtros horarios de corriente y voltaje', () => {
     const event = {timestamp:1000, startup:true, records:[record(0,5,1,{isCurrent:true}),record(4,0,1)]};
-    assert.equal(gridCaptureMatches(event,new Set(['current']),new Set([0]),1000,2000),true);
+    assert.equal(gridCaptureMatches(event,new Set(['current']),new Set([0]),1000,2000),false);
     assert.equal(gridCaptureMatches(event,new Set(['high']),new Set([0]),0,2000),false);
-    assert.equal(gridCaptureMatches(event,new Set(['boot']),new Set([4]),0,2000),true);
-    assert.equal(gridCaptureMatches(event,new Set(['boot']),new Set([4]),1001,2000),false);
 });

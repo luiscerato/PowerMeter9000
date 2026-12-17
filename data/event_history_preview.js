@@ -14,15 +14,15 @@ function eventHistoryTooltip(item) {
         "\nCapturas: " + item.ids.map(id => "#" + id).join(", ") + "\nClic para ver informacion y graficas";
 }
 
-// Libera tooltips antes de reconstruir sus botones; no recibe parametros.
-function disposeEventHistoryTooltips() {
-    document.querySelectorAll("#eventHistory [data-history-tooltip]").forEach(element => bootstrap.Tooltip.getInstance(element)?.dispose());
-    document.querySelectorAll("#eventHistory [data-bs-toggle='dropdown']").forEach(element => bootstrap.Dropdown.getInstance(element)?.dispose());
+// Libera tooltips antes de reconstruir los botones del selector scope.
+function disposeEventHistoryTooltips(scope = "#eventHistory") {
+    document.querySelectorAll(scope + " [data-history-tooltip]").forEach(element => bootstrap.Tooltip.getInstance(element)?.dispose());
+    document.querySelectorAll(scope + " [data-bs-toggle='dropdown']").forEach(element => bootstrap.Dropdown.getInstance(element)?.dispose());
 }
 
-// Agrega tooltips accesibles con contenido multilínea; no recibe parametros.
-function initEventHistoryTooltips() {
-    document.querySelectorAll("#eventHistory [data-history-tooltip]").forEach(element => {
+// Agrega tooltips accesibles a los botones del selector scope.
+function initEventHistoryTooltips(scope = "#eventHistory") {
+    document.querySelectorAll(scope + " [data-history-tooltip]").forEach(element => {
         new bootstrap.Tooltip(element, {container: "body", customClass: "eventHistoryTooltip", delay: {show: 250, hide: 50}});
     });
 }
@@ -76,6 +76,11 @@ function eventHistoryPreviewVisibleMarkers(markers, item, signals) {
 
 // Inicializa la ventana independiente del visor original; no recibe parametros.
 function initEventHistoryPreview() {
+    initEventReport();
+    $("#incidentScope input").on("change",function () {
+        openEventHistoryPreview(eventHistory.selected,eventHistoryPreview.edge,null,this.value);
+    });
+    $("#previewListMode").on("change",renderPreviewMatrix);
     const modal = document.getElementById("eventHistoryPreview");
     document.body.appendChild(modal);
     $(modal).on("shown.bs.modal", () => loadEventHistoryPreviewCapture());
@@ -165,6 +170,7 @@ function initEventHistoryChartTools() {
                 eventHistoryPreview.chartSignals[target] = toggleEventHistorySignals(eventHistoryChartSignals(current), keys.filter(key => available.has(key)));
                 updateEventHistorySignals(); syncEventHistoryChartSettings(form, target);
             });
+            if ("RSTN".includes(label)) toggle.attr("data-line-phase",label);
             toggle.data("signals", keys); shortcuts.append(toggle);
         }
         form.append(shortcuts, $("<button type='submit' class='btn btn-sm btn-primary me-1'>").text("Aplicar"),
@@ -238,21 +244,178 @@ function closeEventHistoryPreview() {
     cancelEventHistoryPreview();
 }
 
-// Abre un tramo; key lo identifica, edge elige el borde y source permite inspeccionar un reinicio independiente.
-function openEventHistoryPreview(key, edge = "start", source = null) {
-    const item = source || eventHistory.result?.intervals.find(item => item.key === key);
-    if (!item) return;
+// Busca los vecinos de item en la misma pista filtrada, separando puntos de estados.
+function historyNeighbors(item) {
+    const items = (eventHistory.plot?.items || []).filter(other => other.subject === item.subject &&
+        !!other.point === !!item.point && (other.point || !other.current || other.state > 1))
+        .sort((a,b) => a.start - b.start);
+    const index = items.findIndex(other => other.key === item.key);
+    return index < 0 ? {} : {"-1":items[index - 1], "1":items[index + 1]};
+}
+
+// Agrupa estados consecutivos de la pista elegida (item) en intervals; stableMs confirma el retorno.
+function historyIncident(item, intervals, stableMs = 60000) {
+    if (item.point || item.current || !item.state) return null;
+    const lane = intervals.filter(r => !r.point && r.lane === item.lane && r.end >= r.start)
+        .sort((a,b) => a.start - b.start);
+    const index = lane.findIndex(r => r.key === item.key);
+    if (index < 0) return null;
+    // Solo atraviesa un retorno corto si hay otra anomalia registrada a continuacion.
+    const connected = i => lane[i].endKnown && !lane[i].continuityLost && lane[i+1].startKnown &&
+        lane[i].end === lane[i+1].start;
+    const included = i => lane[i].state > 1 || (i > 0 && i+1 < lane.length && lane[i].state === 1 &&
+        !lane[i].uncertain && lane[i].end-lane[i].start < stableMs && connected(i-1) && connected(i) &&
+        lane[i-1].state > 1 && lane[i+1].state > 1);
+    if (!included(index)) return null;
+    let first = index, last = index;
+    while (first && connected(first-1) && included(first-1)) first--;
+    while (last+1 < lane.length && connected(last) && included(last+1)) last++;
+    const parts = lane.slice(first,last+1), start = lane[first].start, end = lane[last].end;
+    const next = lane[last+1];
+    const restored = next && connected(last) && next.state === 1;
+    const confirmed = !!restored && !next.uncertain && next.end-end >= stableMs;
+    const ids = new Set(parts.flatMap(part => part.ids));
+    const rows = [...parts];
+    for (const other of intervals) {
+        if (other.subject !== item.subject && !(item.subject === 4 && other.subject < 3)) continue;
+        if (other.point || other.current) {
+            if (other.start >= start && other.start < end) other.ids.forEach(id => ids.add(id));
+            continue;
+        }
+        if (other.subject === item.subject || other.end <= start || other.start >= end) continue;
+        rows.push({...other, start:Math.max(start,other.start), end:Math.min(end,other.end)});
+        if (other.state > 1) other.ids.forEach(id => ids.add(id));
+    }
+    return {...item, start, end, startKnown:lane[first].startKnown, endKnown:confirmed,
+        uncertain:parts.some(p => p.uncertain || p.continuityLost), ids:[...ids], parts, rows,
+        pendingReturn:!!restored && !confirmed};
+}
+
+// Formatea ms sin perder segundos en incidentes de varias horas.
+function incidentDuration(ms) {
+    const seconds = Math.floor(ms/1000);
+    return seconds < 60 ? (ms/1000).toFixed(3).replace(/\.?0+$/, "") + " s" :
+        [Math.floor(seconds/3600), Math.floor(seconds/60)%60, seconds%60].map(n => String(n).padStart(2,"0")).join(":");
+}
+
+// Describe los tiempos de incident por pista, sin sumar fases que ocurren en paralelo.
+function incidentBreakdown(incident) {
+    const totals = new Map(), rows = [];
+    for (const part of incident.rows) {
+        const name = eventHistoryLaneName(part.lane) + " · " + (part.state === 1 && part.lane === incident.lane ?
+            "Retorno transitorio" : eventHistoryName(part));
+        const ms = part.end-part.start;
+        totals.set(name,(totals.get(name) || 0)+ms);
+        rows.push([name + (part.uncertain ? " (parcial)" : ""), reportTime(part.start), reportTime(part.end), incidentDuration(ms)]);
+    }
+    return {rows, totals:[...totals].map(([name,ms]) => name + ": " + incidentDuration(ms))};
+}
+
+// Selecciona en captures los dos bordes reales de item normal, sin confundir el inicio de un corte con su retorno.
+function normalBoundaryItem(item, captures) {
+    const edges = [], ids = new Set(item.ids);
+    for (const capture of captures) {
+        if (!ids.has(capture.id)) continue;
+        for (const record of capture.records) {
+            if (!eventHistoryPreviewMatchesItem(record.states,item)) continue;
+            const at = capture.timestamp + record.offsetMs;
+            if ((record.states.current === 1 && Math.abs(at-item.start)<1) ||
+                (item.endKnown && record.states.previous === 1 && Math.abs(at-item.end)<1))
+                edges.push({id:capture.id,at});
+        }
+    }
+    return {...item, edges, ids:[...new Set(edges.map(e=>e.id))]};
+}
+
+// Acota el contexto de event al punto medio entre cada borde elegido en item y el cambio vecino.
+function boundaryWindow(item,event) {
+    if (item.scope) {
+        const start = item.start-event.timestamp, end = item.end-event.timestamp;
+        let min = -Infinity, max = Infinity;
+        for (const record of gridEventRecords(event)) {
+            if (record.states.subject !== item.subject) continue;
+            if (record.offsetMs < start-1) min = Math.max(min,(start+record.offsetMs)/2);
+            if (record.offsetMs > end+1) max = Math.min(max,(end+record.offsetMs)/2);
+        }
+        return {min,max};
+    }
+    if (!item.edges) return null;
+    const offsets = item.edges.filter(e=>e.id===event.id).map(e=>e.at-event.timestamp);
+    const first = Math.min(...offsets), last = Math.max(...offsets);
+    let min = -Infinity, max = Infinity;
+    for (const record of gridEventRecords(event)) {
+        if (!eventHistoryPreviewMatchesItem(record.states,item)) continue;
+        if (record.offsetMs < first-1) min = Math.max(min,(first+record.offsetMs)/2);
+        if (record.offsetMs > last+1) max = Math.min(max,(last+record.offsetMs)/2);
+    }
+    return {min,max,offsets};
+}
+
+// Arma los pares etiqueta/valor de item para la cabecera del visor y del informe.
+function eventTimeFields(item) {
+    const exact = item.startKnown && item.endKnown;
+    return [[item.startKnown ? "Inicio" : "Observado desde",reportTime(item.start)],
+        ["Fin",item.endKnown ? reportTime(item.end) : item.pendingReturn ? "Retorno por confirmar" :
+            item.lastObserved && !item.uncertain && eventHistory.range.to >= Date.now()-60000 ? "Aún activo" : "Sin cierre registrado"],
+        [exact ? "Duración" : "Tiempo observado",incidentDuration(Math.max(0,item.end-item.start))]];
+}
+
+// Limita el analisis al estado selected e incluye las capturas de esa entrada en intervals sin extender su duracion.
+function selectedStateScope(selected, intervals) {
+    const ids = new Set(selected.ids);
+    for (const entry of intervals) {
+        if (entry.subject === selected.subject && (entry.point || entry.current) &&
+            entry.start >= selected.start && entry.start < selected.end)
+            entry.ids.forEach(id => ids.add(id));
+    }
+    return {...selected,ids:[...ids],parts:[selected],rows:[selected],scope:"Estado seleccionado"};
+}
+
+// Resume la duracion de las condiciones anormales y de las recuperaciones breves de item.
+function incidentScopeText(item) {
+    const normal = item.parts.reduce((sum,r)=>sum+(r.state===1 ? r.end-r.start : 0),0);
+    const abnormal = item.end-item.start-normal;
+    return "Fuera de condiciones normales: " + incidentDuration(abnormal) +
+        (normal ? " · Retorno transitorio: " + incidentDuration(normal) : "");
+}
+
+// Abre key en el borde edge. source identifica un reinicio independiente y scope el alcance de fase.
+function openEventHistoryPreview(key, edge = "start", source = null, scope = "incident") {
+    const selected = source || eventHistory.result?.intervals.find(item => item.key === key);
+    if (!selected) return;
+    const incident = !source && historyIncident(selected,eventHistory.result.intervals);
+    const canChoose = selected.subject < 4 && incident?.parts?.length > 1;
+    let item = incident || (!source && selected.state === 1 && !selected.point ?
+        normalBoundaryItem(selected,eventHistory.captures) : selected);
+    $("#incidentScope").prop("hidden",!canChoose);
+    if (canChoose) {
+        item = scope === "state" ? selectedStateScope(selected,eventHistory.result.intervals) :
+            {...incident,scope:"Incidente completo"};
+        $("#scopeState").prop("checked",scope === "state");
+        $("#scopeIncident").prop("checked",scope !== "state");
+        $("#incidentScopeInfo").text(incidentScopeText(item));
+    }
     cancelEventHistoryPreview(); disposeEventHistoryTooltips();
     eventHistoryPreview.chartSignals = {}; eventHistoryPreview.chartLimits = {};
     eventHistory.selected = key; eventHistoryPreview.item = item; eventHistoryPreview.edge = edge;
+    eventHistoryPreview.focusAt = (edge === "end" && selected.endKnown ? selected.end : selected.start) - item.start;
+    const neighbors = source ? {} : historyNeighbors(selected);
+    for (const button of document.querySelectorAll("[data-history-step]")) {
+        const target = neighbors[button.dataset.historyStep];
+        button.disabled = !target;
+        button.onclick = target ? () => openEventHistoryPreview(target.key,"start",null,scope) : null;
+    }
     eventHistoryPreview.signals = new Set(eventHistorySignalDefinitions().filter(signal =>
         signal[3] === (item.current ? "current" : "voltage") && (item.subject < 4 ? signal[4] === item.subject : signal[4] < 3)).map(signal => signal[1]));
     updateEventHistorySignals();
-    $("#eventHistoryPreviewTitle").text(eventHistoryLaneName(item.lane) + " · " + eventHistoryName(item));
-    $("#eventHistoryPreviewInfo").text(eventHistoryTooltip(item).split("\n").slice(1, 4).join(" · "));
+    const name = incident && item.parts.length > 1 ? "Incidente de suministro" : eventHistoryName(item);
+    $("#eventHistoryPreviewTitle").text(eventHistoryLaneName(item.lane) + " · " + (name === "Normal" ? "Estado normal" : name));
+    renderPreviewMatrix();
+    const info = $("#eventHistoryPreviewInfo").empty();
+    for (const [label,value] of eventTimeFields(item)) info.append($("<span>").text(label), $("<b>").text(value));
     const select = $("#eventHistoryPreviewCapture").empty();
-    for (const id of eventHistoryPreviewCaptureIds(item, eventHistory.captures)) select.append($("<option>").val(id).text("Captura #" + id));
-    select.val(eventHistoryPreviewSource(item, eventHistory.captures, edge));
+    for (const id of incident ? item.ids : eventHistoryPreviewCaptureIds(item, eventHistory.captures)) select.append($("<option>").val(id).text("Captura #" + id));
+    select.val(eventHistoryPreviewSource(item.edges ? item : selected, eventHistory.captures, edge));
     $("#eventHistoryPreviewFastStatus").text("Preparando vista previa...");
     $("#eventHistoryPreviewWaveStatus").text("");
     const modal = document.getElementById("eventHistoryPreview");
@@ -289,7 +452,7 @@ function initEventHistorySignalControls() {
         for (const [phase, index] of ["R", "S", "T", "N"].map((phase, index) => [phase, index])) {
             const keys = definitions.filter(signal => signal[4] === index && (kind === "phase" || signal[3] === kind)).map(signal => signal[1]);
             group.append($("<button type='button' class='btn btn-outline-secondary'>").text(phase)
-                .attr({"data-signals": keys.join(","), "data-select-only": String(kind === "phase"), "aria-label": label + " " + phase}));
+                .attr({"data-line-phase":phase, "data-signals": keys.join(","), "data-select-only": String(kind === "phase"), "aria-label": label + " " + phase}));
         }
         host.append(group);
     }
@@ -329,11 +492,11 @@ function updateEventHistorySignals() {
         for (const series of data) {
             series.visible = chartSelection.has(series.signalKey);
             series.axisYType = series.signalKind === "current" && voltage ? "secondary" : "primary";
+            series.lineDashType = series.axisYType === "secondary" ? "dash" : "solid";
         }
         chart.render();
     }
-    if (eventHistoryPreview.item) renderEventHistoryPreviewRecords(eventHistoryPreviewVisibleMarkers(
-        eventHistoryPreview.markers, eventHistoryPreview.item, selection), eventHistoryPreview.item.start);
+    renderDetailedMarkers(eventHistoryPreview);
 }
 
 // Devuelve la seleccion local de chart o la global, limitada a las series disponibles.
@@ -397,7 +560,7 @@ function groupEventHistoryPreviewSections(segments, origin, maxGap = 15000) {
 function renderEventHistoryPreviewSections() {
     const state = eventHistoryPreview;
     state.sections = groupEventHistoryPreviewSections([...state.fastSegments, ...state.waveSegments], state.item.start);
-    const target = state.viewMode === "section" ? state.sectionAt : state.edge === "end" && state.item.endKnown ? state.item.end - state.item.start : 0;
+    const target = state.viewMode === "section" ? state.sectionAt : state.focusAt;
     let selected = -1, distance = Infinity;
     state.sections.forEach((section, index) => {
         const delta = Math.max(section.start - target, target - section.end, 0);
@@ -468,13 +631,15 @@ function eventHistoryMarkerName(marker) {
 
 // Arma la tabla compacta en orden temporal, con origin como fecha Unix del cero.
 function renderEventHistoryPreviewRecords(markers, origin) {
-    const body = $("#eventHistoryPreviewRecords").removeClass("d-none").find("tbody").empty();
+    const body = $("#eventHistoryPreviewRecords").toggleClass("d-none",$("#previewListMode").val()==="compact").find("tbody").empty();
     const rows = markers.some(marker => Math.abs(marker.at) < 0.05) ? markers :
         [...markers, {at: 0, durationMs: 0}].sort((a, b) => a.at - b.at);
     for (const marker of rows) {
         const date = new Date(origin + marker.at).toLocaleString("es-AR");
         const time = $("<th scope='row'>").append($("<button type='button' class='btn btn-link btn-sm'>").text(eventHistoryPreviewRelativeTime(marker.at))
             .attr("title", date).on("click", () => {
+                if (marker.entry && !eventHistoryPreview.sections.some(s=>s.start<=marker.at && marker.at<=s.end))
+                    return openEventHistoryPreview(marker.entry.key);
                 eventHistoryPreview.viewMode = "custom";
                 setEventHistoryPreviewRange([marker.at - 50, marker.at + Math.max(0, marker.durationMs) + 50]);
                 renderEventHistoryPreviewSections();
@@ -531,7 +696,9 @@ function renderEventHistoryPreview() {
     for (const chart of state.charts) chart.destroy();
     state.charts = [];
     state.markers = collectEventHistoryMarkers(state.events, origin);
-    renderEventHistoryPreviewRecords(eventHistoryPreviewVisibleMarkers(state.markers, state.item, state.signals), origin);
+    if (state.item.scope) state.markers = incidentChronology(state.item).map(entry=>chronologyMarker(entry,origin));
+    else if (state.item.edges) state.markers = state.markers.filter(marker =>
+        marker.at >= -0.999 && marker.at <= state.item.end - origin + 0.999);
     const definitions = [[state.fastSegments, "eventHistoryPreviewFast", 30, false], [state.waveSegments, "eventHistoryPreviewWave", 0.25, true]];
     for (const [segments, target, gap, wave] of definitions) {
         const samples = mergeEventHistorySamples(segments, origin, gap);
@@ -583,6 +750,14 @@ async function loadEventHistoryPreviewCapture() {
     const ids = [...state.item.ids].sort((a, b) => a - b);
     state.loading = true;
     $("#eventHistoryPreviewFastStatus").text("Cargando capturas FAST...");
+    $("#reportOpen").prop("disabled", true);
+    if (!ids.length) {
+        state.loading = false;
+        $("#eventHistoryPreviewFastStatus,#reportMessage").text("No hay capturas de los extremos en este período.");
+        $("#eventHistoryPreviewWaveStatus").empty();
+        return;
+    }
+    $("#reportMessage").text("Cargando capturas…");
     $("#eventHistoryPreviewWaveStatus").text("Consultando oscilografias...");
     try {
         const scope = await refreshCaptureCacheScope(controller.signal), original = eventHistory.cacheScope;
@@ -594,7 +769,11 @@ async function loadEventHistoryPreviewCapture() {
                 const stamp = eventHistory.captures.find(capture => capture.id === id)?.timestamp;
                 const event = await loadCachedFast(id, stamp, scope, controller.signal);
                 if (token !== state.token) return;
-                state.events.push(event); state.fastSegments.push({timestamp: event.timestamp, samples: gridFastDisplaySamples(event)});
+                const bounds = boundaryWindow(state.item,event);
+                const samples = gridFastDisplaySamples(event);
+                state.events.push(event);
+                state.fastSegments.push({timestamp:event.timestamp, bounds, samples:bounds ?
+                    samples.filter(s=>s.relativeMs>=bounds.min && s.relativeMs<=bounds.max) : samples});
                 state.event = state.events.find(event => event.id === selected) || state.events[0];
                 $("#eventHistoryPreviewDetails").prop("disabled", false);
                 renderEventHistoryPreview();
@@ -607,6 +786,7 @@ async function loadEventHistoryPreviewCapture() {
         }
         for (const event of state.events) {
             try {
+                const bounds = boundaryWindow(state.item,event);
                 const info = await loadCachedWaveIndex(event, scope, controller.signal);
                 if (token !== state.token) return;
                 if (info.pending || info.unavailable || event.lateWaveLookup && !info.captures?.length)
@@ -619,7 +799,12 @@ async function loadEventHistoryPreviewCapture() {
                         $("#eventHistoryPreviewWaveStatus").text("Leyendo oscilografia #" + capture.id + "...");
                         const wave = await loadCachedWave(event, capture, scope, controller.signal);
                         if (token !== state.token) return;
-                        state.waves.push(wave); state.waveSegments.push({timestamp: event.timestamp, samples: gridRegularSamples(wave.samples, 0.125)});
+                        if (bounds && Number.isFinite(wave.triggerMs) && (wave.triggerMs<bounds.min || wave.triggerMs>bounds.max)) continue;
+                        const samples = gridRegularSamples(wave.samples, 0.125);
+                        const visible = bounds ? samples.filter(s=>s.relativeMs>=bounds.min && s.relativeMs<=bounds.max) : samples;
+                        if (!visible.length) continue;
+                        state.waves.push(wave); state.waveSegments.push({timestamp: event.timestamp, fastId:event.id, waveId:capture.id,
+                            triggerMs:wave.triggerMs, samples:visible});
                         renderEventHistoryPreview();
                     } catch (error) {
                         if (controller.signal.aborted) throw error;
@@ -639,9 +824,15 @@ async function loadEventHistoryPreviewCapture() {
         $("#eventHistoryPreviewWarnings").text(failures.length ? "Lecturas pendientes: " + failures.join("; ") : "");
     } catch (error) {
         if (token === state.token && !controller.signal.aborted) $("#eventHistoryPreviewWarnings").text(error.message);
-    } finally { if (token === state.token) state.loading = false; }
+    } finally {
+        if (token === state.token) {
+            state.loading = false;
+            $("#reportOpen").prop("disabled", !state.events.length);
+            $("#reportMessage").text(state.events.length ? "" : "No hay capturas disponibles.");
+        }
+    }
 }
 
-if (typeof module !== "undefined") module.exports = {eventHistoryPreviewSource, eventHistoryPreviewMatchesItem, eventHistoryPreviewCaptureIds,
+if (typeof module !== "undefined") module.exports = {selectedStateScope,normalBoundaryItem, historyIncident, incidentDuration, eventHistoryPreviewSource, eventHistoryPreviewMatchesItem, eventHistoryPreviewCaptureIds,
     eventHistoryPreviewLaneMarkers, eventHistoryPreviewVisibleMarkers, eventHistoryPreviewRelativeTime, mergeEventHistorySamples, collectEventHistoryMarkers, groupEventHistoryPreviewSections,
     eventHistorySignalDefinitions, toggleEventHistorySignals, eventHistoryPreviewAxis};

@@ -1866,12 +1866,10 @@ function showGridStates(states = {}, ages = {}) {
         phase_loss: "Sin tensión", abnormal: "Fuera de rango", outage: "Corte total"};
     ["r", "s", "t", "overall"].forEach((key) => {
         const state = states[key];
-        const color = state === "normal" ? "text-success" :
-            state === "phase_loss" || state === "outage" ? "text-danger" : labels[state] ? "text-warning" : "text-muted";
-        const stateClass = state === "normal" ? "normal" :
-            state === "phase_loss" || state === "outage" ? "danger" : labels[state] ? "warning" : "unknown";
-        $("#gridStatusCard_" + key).attr("data-state", stateClass);
-        $("#gridState_" + key).attr("class", "fw-bold " + color).text(labels[state] || "Sin datos");
+        const type=({normal:"normal",undervoltage:"low",overvoltage:"high",phase_loss:"outage",outage:"outage",abnormal:"abnormal"})[state] || "unknown";
+        const color=eventHistoryColors[type];
+        $("#gridStatusCard_" + key).attr("data-state",type).css("border-left-color",color);
+        $("#gridState_" + key).attr("class","fw-bold gridStateInk").css("--state",color).text(labels[state] || "Sin datos");
         const ageMs = Number(ages[key]);
         $("#gridStateAge_" + key).text(labels[state] && Number.isFinite(ageMs) && ageMs >= 0
             ? "Desde hace " + formatGridStateAge(ageMs) : "");

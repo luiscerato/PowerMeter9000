@@ -191,7 +191,6 @@ void GridEventStore::startStartupCapture(const phaseState* phases[3], gridCondit
 	// Al recuperar un estado temprano, el anillo ya contiene las lecturas acumuladas durante el montaje NAND.
 	armCapture(candidate, millis());
 	confirmCandidate(candidate, sampleMs, sampleMs);
-	if (capture.active) capture.startupWavePending = true;
 	for (uint8_t index = 0; index < 3; ++index) {
 		Candidate phaseChange = candidate;
 		phaseChange.subject = GridEventFormat::Subject(index);
@@ -281,14 +280,6 @@ void GridEventStore::poll()
 		if (!requestPending) finishCapture(false);
 		return;
 	}
-	if (capture.startupWavePending && waveCaptureAllows(1U)) {
-		// FAST puede existir antes que Wave. Vincular la primera onda disponible sin mover el origen FAST.
-		const uint64_t nowUs = meterFastTimeUs(millis());
-		if (waveCaptureTrigger(nowUs, true)) {
-			capture.startupWavePending = false;
-			rememberWaveCrossing(nowUs);
-		}
-	}
 	storeMetrics.captureActive = true;
 	storeMetrics.rootPending = capture.rootAssigned && !capture.rootWritten;
 	// La raiz de estado es inmutable; una raiz puntual necesita su duracion y extremo finales.
@@ -368,6 +359,44 @@ uint8_t GridEventStore::getEntries(uint32_t fromId, uint32_t toId, bool last, Gr
 	const uint8_t count = scanEntries(fromId, toId, last, entries, maxEntries, catalog);
 	xSemaphoreGive(scanMutex);
 	return count;
+}
+
+// Recorre cada bloque una vez; no mantiene el mutex mientras HTTP transmite sus paginas.
+bool GridEventStore::nextFastBlock(uint16_t newest, uint16_t& step, uint32_t from, uint32_t to,
+	GridEventIndexEntry* entries, uint8_t& count)
+{
+	count = 0;
+	StoreFormatGuard guard(formatPaused, activeCalls);
+	if (!guard || !scanMutex) return false;
+	NandPartitionInfo info;
+	partition.getInfo(info);
+	if (!info.enabled || info.blockCount > 64) return false;
+	while (step < info.blockCount && !count) {
+		const uint16_t block = (newest + info.blockCount - step++) % info.blockCount;
+		portENTER_CRITICAL(&catalogMux);
+		const auto summary = blockCatalog[block];
+		portEXIT_CRITICAL(&catalogMux);
+		if (!summary.eventCount || summary.newestId < from || summary.oldestId > to) continue;
+		if (!partition.isUsableBlock(block) || !xSemaphoreTake(scanMutex, pdMS_TO_TICKS(250))) return false;
+		bool ok = true;
+		for (uint8_t page = 0; page < WinbondSpiNand::pagesPerBlock;) {
+			GridEventFormat::ListHeader header;
+			bool valid, erased;
+			if (!readHeader(block, page, header, valid, erased)) { ok = false; break; }
+			if (erased) break;
+			if (!valid) { ++page; continue; }
+			if (header.eventId >= from && header.eventId <= to) {
+				auto& entry = entries[count++];
+				entry.block = block;
+				entry.page = page;
+				entry.header = header;
+			}
+			page += header.pageCount;
+		}
+		xSemaphoreGive(scanMutex);
+		if (!ok) return false;
+	}
+	return true;
 }
 
 // Busca una captura por ID recorriendo sus cabeceras desde NAND con prioridad baja.

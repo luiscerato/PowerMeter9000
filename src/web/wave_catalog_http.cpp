@@ -237,12 +237,27 @@ void handleCatalog(AsyncWebServerRequest* request, bool fast) {
     auto expected = jobState::ready;
     if (job.state.compare_exchange_strong(expected, jobState::serving)) {
         if (job.fast == fast && job.cursor == cursor) {
-            auto* response = request->beginResponse(job.ok ? 200 : 503, "application/json",
-                job.ok ? job.result : String("{\"reason\":\"catalog_read_failed\"}"));
+            if (!job.ok) {
+                job.result = String();
+                job.state.store(jobState::idle);
+                request->send(503, "application/json", "{\"reason\":\"catalog_read_failed\"}");
+                return;
+            }
+            const size_t resultLength = job.result.length();
+            auto* response = request->beginResponse("application/json", resultLength,
+                [resultLength](uint8_t* buffer, size_t maxLength, size_t offset) -> size_t {
+                    if (offset >= resultLength) return 0;
+                    const size_t count = min(maxLength, resultLength - offset);
+                    memcpy(buffer, job.result.c_str() + offset, count);
+                    return count;
+                });
             response->addHeader("Cache-Control", "no-store");
-            job.result = String(); job.state.store(jobState::idle);
             retainDataRead();
-            request->onDisconnect([]() { releaseDataRead(); });
+            request->onDisconnect([]() {
+                job.result = String();
+                job.state.store(jobState::idle);
+                releaseDataRead();
+            });
             request->send(response); return;
         }
         job.state.store(millis() - job.completedMs >= 2000 ? jobState::idle : jobState::ready);

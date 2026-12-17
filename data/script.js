@@ -51,7 +51,7 @@ function resetPageScroll() {
 // pageId: id de la seccion a mostrar.
 function showAppPage(pageId) {
     if (typeof pauseHistoryCacheRequest === "function") pauseHistoryCacheRequest();
-    const titles = {home: "Power Meter", allMeasures: "Mediciones", history: "Histórico", consumption: "Consumo", logs: "Logs", gridEvents: "Eventos", waveCatalog: "Oscilografías", eventHistory: "Historial", scopePage: "Osciloscopio", qualityPage: "Calidad de energía", settings: "Configuración"};
+    const titles = {home: "Power Meter", allMeasures: "Mediciones", history: "Histórico", consumption: "Consumo", logs: "Logs", gridEvents: "Eventos", waveCatalog: "Oscilografías", eventHistory: "Historial", reports: "Informes", scopePage: "Osciloscopio", qualityPage: "Calidad de energía", settings: "Configuración"};
     if (!Object.prototype.hasOwnProperty.call(titles, pageId)) pageId = "home";
     const samePage = showAppPage.current === pageId;
     const initialPage = showAppPage.current == null;
@@ -78,6 +78,9 @@ function showAppPage(pageId) {
     $("#qualityPage").toggleClass("d-none", pageId !== "qualityPage");
     $("#mainViews > .tab-pane").removeClass("active");
     if (!capturePage) $("#" + pageId).addClass("active");
+    const reports = document.querySelector("#reports iframe");
+    if (pageId === "reports") reports.src = "report.html";
+    else if (reports.hasAttribute("src")) reports.removeAttribute("src");
     if (typeof setEventHistoryActive === "function") setEventHistoryActive(pageId === "eventHistory");
     if (typeof setGridCaptureFiltersActive === "function") setGridCaptureFiltersActive(pageId === "gridEvents");
     if (typeof setWaveCatalogActive === "function") setWaveCatalogActive(pageId === "waveCatalog");

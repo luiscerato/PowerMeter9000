@@ -40,7 +40,12 @@ function fillAppAppearanceSettings() {
 // Actualiza colores de las graficas creadas sin consultas de red; sin parametros.
 function refreshAppAppearance() {
     const charts = [];
-    for (const phase of ['R','S','T','N']) document.documentElement.style.setProperty('--phase'+phase,appPhaseColor(phase));
+    for (const phase of ["R","S","T","N"]) {
+        const style=document.documentElement.style;
+        style.setProperty("--phase"+phase,appPhaseColor(phase));
+        // La opacidad elegida para las curvas no debe desvanecer las referencias de la interfaz.
+        style.setProperty("--phaseInk"+phase,appAppearance[phase]);
+    }
     if (typeof Scope !== 'undefined') {
         for (const wave of Scope.Data?.waves || []) wave.color = appPhaseColor(wave.id.slice(1),wave.id[0] === 'i' ? .22 : 0);
         if (Scope.chart) charts.push(Scope.chart);

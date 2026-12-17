@@ -119,7 +119,9 @@ size_t DiagnosticReadSession::copyChunk(uint8_t* destination, size_t capacity, s
 		return count;
 	}
 	if (currentBuffer == bufferCount) {
-		if (xQueueReceive(readyQueue, &currentBuffer, 0) != pdPASS) {
+		const auto ready = xQueueReceive(readyQueue, &currentBuffer, pdMS_TO_TICKS(20));
+		if (!active) return 0;
+		if (ready != pdPASS) {
 			if (!producerFailed) return RESPONSE_TRY_AGAIN;
 			cancel(id);
 			return 0;

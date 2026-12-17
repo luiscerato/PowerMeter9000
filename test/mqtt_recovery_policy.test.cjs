@@ -11,7 +11,7 @@ test('MQTT nace activo si no hay preferencia y respeta el ajuste guardado', () =
     assert.match(source, /options\.putBool\("mqtt-restart", enabled\)/);
 });
 
-test('MQTT espera una hora, limita los reintentos y rearma tras una conexion estable', () => {
+test('MQTT espera diez minutos, limita los reintentos y rearma tras una conexion estable', () => {
     const source = `
         ${readFileSync('src/mqtt_recovery_policy.h','utf8').replace('#pragma once','').replace('bool update(', 'constexpr bool update(')}
         // Simula la perdida de MQTT, una caida Wi-Fi y el reinicio; sin parametros.
@@ -20,12 +20,12 @@ test('MQTT espera una hora, limita los reintentos y rearma tras una conexion est
             mqttRecoveryPolicy before;
             if (before.update(1, false, false, attempted)) return false;
             if (before.update(10, true, false, attempted)) return false;
-            if (before.update(3600009, true, false, attempted)) return false;
-            if (!before.update(3600010, true, false, attempted)) return false;
-            if (before.update(3600011, false, false, attempted)) return false;
+            if (before.update(600009, true, false, attempted)) return false;
+            if (!before.update(600010, true, false, attempted)) return false;
+            if (before.update(600011, false, false, attempted)) return false;
             if (before.update(4000000, true, false, attempted)) return false;
-            if (before.update(7599999, true, false, attempted)) return false;
-            if (!before.update(7600000, true, false, attempted)) return false;
+            if (before.update(4599999, true, false, attempted)) return false;
+            if (!before.update(4600000, true, false, attempted)) return false;
             attempted = 1;
             mqttRecoveryPolicy after;
             if (after.update(0, true, false, attempted)) return false;
@@ -37,7 +37,7 @@ test('MQTT espera una hora, limita los reintentos y rearma tras una conexion est
             if (attempted) return false;
             const uint32_t start = UINT32_MAX - 1000U;
             after.update(start, true, false, attempted);
-            return after.update(start + 3600000U, true, false, attempted);
+            return after.update(start + 600000U, true, false, attempted);
         }
         static_assert(run(), "invalid MQTT recovery timing");
         ${readFileSync('src/heap_recovery_policy.h','utf8').replace('#pragma once','').replace('bool update(', 'constexpr bool update(')}

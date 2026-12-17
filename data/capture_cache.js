@@ -58,17 +58,18 @@ function touchCaptureBuffer(db, key) {
     }, 1000);
 }
 
-// Lee el binario sin esperar escrituras; key es una clave de dispositivo/generacion/captura.
-async function readCaptureBuffer(key) {
+// Lee el binario; key identifica la captura y onSource informa RAM, IndexedDB o fallo de caché.
+async function readCaptureBuffer(key, onSource = null) {
     const memory = captureCacheState.memory.get(key);
-    if (memory) { rememberCaptureBuffer(key, memory); return memory; }
+    if (memory) { onSource?.("RAM"); rememberCaptureBuffer(key, memory); return memory; }
     const db = await openCaptureCache();
-    if (!db) return null;
+    if (!db) { onSource?.("sin IndexedDB ni copia RAM"); return null; }
     return new Promise(resolve => {
         try {
             const request = db.transaction("records", "readonly").objectStore("records").get(key);
             request.onsuccess = () => {
                 const result = request.result?.buffer || null;
+                onSource?.(result ? "IndexedDB" : "fallo de caché (IndexedDB)");
                 if (result) touchCaptureBuffer(db, key);
                 resolve(result);
             };
@@ -152,17 +153,19 @@ function renderCaptureCacheStatus() {
     if (target) target.textContent = "Cache local: " + captureCacheState.hits + " lecturas reutilizadas · " + captureCacheState.downloads + " descargas binarias";
 }
 
-// Serializa el acceso a key; identity/path validan el origen, decode/complete el binario, y oldKeys busca claves antiguas.
-function cachedCapture(key, identity, path, signal, decode, complete, oldKeys = null) {
+// Serializa el acceso a key; identity/path validan origen, decode/complete verifican datos, oldKeys migra y onCacheSource diagnostica.
+function cachedCapture(key, identity, path, signal, decode, complete, oldKeys = null, onCacheSource = null) {
     const job = async () => {
         if (signal.aborted) throw new DOMException("Cancelado", "AbortError");
-        const cached = key ? await readCaptureBuffer(key) : null;
+        if (!key) onCacheSource?.("sin clave válida; no reutilizable");
+        const cached = key ? await readCaptureBuffer(key, onCacheSource) : null;
         if (signal.aborted) throw new DOMException("Cancelado", "AbortError");
         if (cached) {
             try {
                 const decoded = decode(cached);
                 if (complete(decoded)) { ++captureCacheState.hits; renderCaptureCacheStatus(); return decoded; }
             } catch (_) { /* El CRC o la referencia no coinciden: recuperar el original. */ }
+            onCacheSource?.("entrada inválida; se elimina y recupera del medidor");
             await removeCaptureBuffer(key);
         }
         if (key && oldKeys) for (const old of await oldKeys()) {
@@ -173,9 +176,11 @@ function cachedCapture(key, identity, path, signal, decode, complete, oldKeys = 
             try { decoded = decode(buffer); } catch (_) { continue; }
             if (!complete(decoded)) continue;
             await writeCaptureBuffer(key, buffer, old);
+            onCacheSource?.("caché anterior migrada");
             ++captureCacheState.hits; renderCaptureCacheStatus();
             return decoded;
         }
+        onCacheSource?.("medidor (descarga binaria)");
         ++captureCacheState.downloads; renderCaptureCacheStatus();
         const response = await fetchEventHistory(path, signal, "capture");
         if (identity && response.identity && response.identity !== identity) throw new Error("El almacenamiento cambio durante la lectura. Actualice el historial.");
@@ -221,8 +226,8 @@ function cachedWaveBuffer(capture, scope, signal, decode) {
         key ? () => legacyWaveCacheKeys(scope, capture) : null);
 }
 
-// Lee un FAST completo reutilizable; id/timestamp provienen del indice, scope del firmware y signal cancela la accion.
-function loadCachedFast(id, timestamp, scope, signal) {
+// Lee un FAST; id/timestamp provienen del índice, scope identifica firmware, signal cancela y onCacheSource informa origen.
+function loadCachedFast(id, timestamp, scope, signal, onCacheSource = null) {
     const stamp = Number(timestamp), knownTime = Number.isFinite(stamp) && stamp > 0;
     const key = knownTime ? captureCacheKey(scope, "fast", [4, id, stamp.toFixed(1)]) : null;
     const identity = scope ? scope.deviceId + ":" + scope.fastEpoch : null;
@@ -231,7 +236,7 @@ function loadCachedFast(id, timestamp, scope, signal) {
         if (event.id !== id || knownTime && Math.abs(event.timestamp - stamp) > 0.2) throw new Error("La captura no coincide con el indice.");
         event.cacheIdentity = identity;
         return event;
-    }, event => !event.partial);
+    }, event => !event.partial, null, onCacheSource);
 }
 
 // Consulta las Wave actuales y comprueba su propietario; event es el FAST, scope su identidad y signal cancela.
